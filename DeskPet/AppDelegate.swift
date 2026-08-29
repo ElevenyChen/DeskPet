@@ -2821,6 +2821,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func catScaleChanged(_ sender: NSSlider) {
         settings.catScale = sender.doubleValue
+        // Cached frames were downsampled for the old scale; re-decode at the new one
+        CatFrames.clearCache()
         if usingPNG, let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup), !pf.isEmpty {
             resizeCatWindow(for: pf[0])
         }

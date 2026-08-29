@@ -31,13 +31,53 @@ struct CatFrames {
     // burning constant CPU and churning RAM. Main-thread only, no locking.
     private static var frameCache: [String: [NSImage]?] = [:]
     private static var groupsCache: [String: [String]] = [:]
+    private static var pawPrintCache: NSImage??
+
+    // Source PNGs are 1536×1024 but the cat window is only ~160pt × catScale;
+    // caching full-size decoded bitmaps cost ~300MB. Downsample at load to
+    // what the screen actually needs and cache only the small version.
+    private static var targetLongEdge: CGFloat {
+        let screenScale = NSScreen.main?.backingScaleFactor ?? 2
+        return max(320, 160 * CGFloat(SettingsManager.shared.catScale) * screenScale)
+    }
+
+    // Call when catScale changes so frames re-decode at the new target size
+    static func clearCache() {
+        frameCache.removeAll()
+        groupsCache.removeAll()
+        pawPrintCache = nil
+    }
+
+    private static func downsampled(_ img: NSImage, longEdge: CGFloat) -> NSImage {
+        let size = img.size
+        let maxEdge = max(size.width, size.height)
+        guard maxEdge > longEdge, size.width > 0, size.height > 0 else { return img }
+        let k = longEdge / maxEdge
+        let w = max(1, Int(size.width * k))
+        let h = max(1, Int(size.height * k))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return img }
+        rep.size = NSSize(width: w, height: h)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        img.draw(in: NSRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+        NSGraphicsContext.restoreGraphicsState()
+        let out = NSImage(size: NSSize(width: w, height: h))
+        out.addRepresentation(rep)
+        return out
+    }
 
     private static func loadFrames(from dir: String) -> [NSImage]? {
         if let cached = frameCache[dir] { return cached }
+        let edge = targetLongEdge
         var images: [NSImage] = []
         for i in 0..<20 {
             if let img = NSImage(contentsOfFile: "\(dir)/\(i).png") {
-                images.append(img)
+                images.append(downsampled(img, longEdge: edge))
             } else {
                 break
             }
@@ -110,8 +150,12 @@ struct CatFrames {
     }
 
     static func pawPrintImage() -> NSImage? {
+        if let cached = pawPrintCache { return cached }
         guard let base = spritesDir else { return nil }
-        return NSImage(contentsOfFile: "\(base)/paw_print/0.png")
+        let img = NSImage(contentsOfFile: "\(base)/paw_print/0.png")
+            .map { downsampled($0, longEdge: 128) }
+        pawPrintCache = img
+        return img
     }
 
     static func customIcon() -> NSImage? {
