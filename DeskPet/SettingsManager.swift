@@ -8,6 +8,17 @@ class SettingsManager {
     private let remindersKey = "customReminders"
     private let alarmsKey = "customAlarms"
 
+    // In-memory caches for the JSON-backed lists. Timers hit these getters
+    // every second (menu bar title, idle checks), and decoding the whole
+    // history from UserDefaults each time wastes CPU and churns memory.
+    // Main-thread only; setters keep cache and defaults in sync.
+    private var remindersCache: [ReminderItem]?
+    private var alarmsCache: [AlarmItem]?
+    private var focusSessionsCache: [FocusSession]?
+    private var breakPeriodsCache: [BreakPeriod]?
+    private var workSegmentsCache: [WorkSegment]?
+    private var dutyPeriodsCache: [DutyPeriod]?
+
     var globalMode: GlobalMode {
         get { GlobalMode(rawValue: defaults.integer(forKey: "globalMode")) ?? .normal }
         set { defaults.set(newValue.rawValue, forKey: "globalMode") }
@@ -60,13 +71,19 @@ class SettingsManager {
 
     var reminders: [ReminderItem] {
         get {
-            guard let data = defaults.data(forKey: remindersKey),
-                  let items = try? JSONDecoder().decode([ReminderItem].self, from: data) else {
-                return ReminderItem.defaults
+            if let cached = remindersCache { return cached }
+            let items: [ReminderItem]
+            if let data = defaults.data(forKey: remindersKey),
+               let decoded = try? JSONDecoder().decode([ReminderItem].self, from: data) {
+                items = decoded
+            } else {
+                items = ReminderItem.defaults
             }
+            remindersCache = items
             return items
         }
         set {
+            remindersCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: remindersKey)
             }
@@ -113,13 +130,14 @@ class SettingsManager {
 
     var alarms: [AlarmItem] {
         get {
-            guard let data = defaults.data(forKey: alarmsKey),
-                  let items = try? JSONDecoder().decode([AlarmItem].self, from: data) else {
-                return []
-            }
+            if let cached = alarmsCache { return cached }
+            let items = defaults.data(forKey: alarmsKey)
+                .flatMap { try? JSONDecoder().decode([AlarmItem].self, from: $0) } ?? []
+            alarmsCache = items
             return items
         }
         set {
+            alarmsCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: alarmsKey)
             }
@@ -164,13 +182,14 @@ class SettingsManager {
 
     var focusSessions: [FocusSession] {
         get {
-            guard let data = defaults.data(forKey: "focusSessions"),
-                  let items = try? JSONDecoder().decode([FocusSession].self, from: data) else {
-                return []
-            }
+            if let cached = focusSessionsCache { return cached }
+            let items = defaults.data(forKey: "focusSessions")
+                .flatMap { try? JSONDecoder().decode([FocusSession].self, from: $0) } ?? []
+            focusSessionsCache = items
             return items
         }
         set {
+            focusSessionsCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: "focusSessions")
             }
@@ -207,13 +226,14 @@ class SettingsManager {
 
     var breakPeriods: [BreakPeriod] {
         get {
-            guard let data = defaults.data(forKey: "breakPeriods"),
-                  let items = try? JSONDecoder().decode([BreakPeriod].self, from: data) else {
-                return []
-            }
+            if let cached = breakPeriodsCache { return cached }
+            let items = defaults.data(forKey: "breakPeriods")
+                .flatMap { try? JSONDecoder().decode([BreakPeriod].self, from: $0) } ?? []
+            breakPeriodsCache = items
             return items
         }
         set {
+            breakPeriodsCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: "breakPeriods")
             }
@@ -253,13 +273,14 @@ class SettingsManager {
 
     var workSegments: [WorkSegment] {
         get {
-            guard let data = defaults.data(forKey: "workSegments"),
-                  let items = try? JSONDecoder().decode([WorkSegment].self, from: data) else {
-                return []
-            }
+            if let cached = workSegmentsCache { return cached }
+            let items = defaults.data(forKey: "workSegments")
+                .flatMap { try? JSONDecoder().decode([WorkSegment].self, from: $0) } ?? []
+            workSegmentsCache = items
             return items
         }
         set {
+            workSegmentsCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: "workSegments")
             }
@@ -299,13 +320,14 @@ class SettingsManager {
 
     var dutyPeriods: [DutyPeriod] {
         get {
-            guard let data = defaults.data(forKey: "dutyPeriods"),
-                  let items = try? JSONDecoder().decode([DutyPeriod].self, from: data) else {
-                return []
-            }
+            if let cached = dutyPeriodsCache { return cached }
+            let items = defaults.data(forKey: "dutyPeriods")
+                .flatMap { try? JSONDecoder().decode([DutyPeriod].self, from: $0) } ?? []
+            dutyPeriodsCache = items
             return items
         }
         set {
+            dutyPeriodsCache = newValue
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: "dutyPeriods")
             }

@@ -25,7 +25,15 @@ struct CatFrames {
         }
     }
 
+    // Sprites never change while the app runs (adding files requires a clean
+    // build anyway), so cache everything — the animation timer calls
+    // pngFrames() every tick, and decoding PNGs from disk per frame was
+    // burning constant CPU and churning RAM. Main-thread only, no locking.
+    private static var frameCache: [String: [NSImage]?] = [:]
+    private static var groupsCache: [String: [String]] = [:]
+
     private static func loadFrames(from dir: String) -> [NSImage]? {
+        if let cached = frameCache[dir] { return cached }
         var images: [NSImage] = []
         for i in 0..<20 {
             if let img = NSImage(contentsOfFile: "\(dir)/\(i).png") {
@@ -34,26 +42,32 @@ struct CatFrames {
                 break
             }
         }
-        return images.isEmpty ? nil : images
+        let result: [NSImage]? = images.isEmpty ? nil : images
+        frameCache[dir] = result
+        return result
     }
 
     static func actionGroups(for state: CatState) -> [String] {
         guard let base = spritesDir else { return [] }
         let dir = "\(base)/\(folderName(for: state))"
+        if let cached = groupsCache[dir] { return cached }
         let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
         var groups: [String] = []
-        for name in contents {
-            var isDir: ObjCBool = false
-            let path = "\(dir)/\(name)"
-            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue,
-               !name.hasPrefix(".") {
-                if loadFrames(from: path) != nil {
-                    groups.append(name)
+        if let contents = try? fm.contentsOfDirectory(atPath: dir) {
+            for name in contents {
+                var isDir: ObjCBool = false
+                let path = "\(dir)/\(name)"
+                if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue,
+                   !name.hasPrefix(".") {
+                    if loadFrames(from: path) != nil {
+                        groups.append(name)
+                    }
                 }
             }
         }
-        return groups.sorted()
+        let sorted = groups.sorted()
+        groupsCache[dir] = sorted
+        return sorted
     }
 
     static func pngFrames(for state: CatState, group: String? = nil) -> [NSImage]? {

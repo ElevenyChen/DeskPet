@@ -41,13 +41,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hardReminderShowsSnooze = true
     var isFocusOverlay = false
     var isSoftReminderActive = false
-    private var sleepAfterOverlay = false
     private var idleCheckTimer: Timer?
     private var idleCandidateStart: Date?
     private var idleLongPromptShown = false
     private var idlePromptActive = false
-    private var overworkNotifiedMark = 0
-    private var lastOverworkStretchStart: Date?
     private var lastBreakNudgeAt: Date?
     private var hardReminderButtonTitle: String?
     private var pendingOverlayItem: ReminderItem?
@@ -95,7 +92,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.checkStaleDutyOnLaunch()
         }
         idleCheckTimer = commonTimer(30, repeats: true) { [weak self] _ in
-            self?.checkIdleAndOverwork()
+            self?.checkIdleState()
         }
         if focusManager.currentSession != nil {
             showFocusHUD()
@@ -128,6 +125,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Timers registered in .common mode keep firing while modal dialogs
     // (NSAlert.runModal) or menu tracking are active — otherwise every
     // animation freezes whenever a dialog is open.
+    // Menu-bar apps aren't the active app, so a bare runModal can appear
+    // behind other windows — activate and float every dialog.
+    @discardableResult
+    private func runAlertFront(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.level = .floating
+        return alert.runModal()
+    }
+
     @discardableResult
     private func commonTimer(_ interval: TimeInterval, repeats: Bool, block: @escaping (Timer) -> Void) -> Timer {
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: repeats, block: block)
@@ -1194,8 +1200,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func restoreCatWindowSize() {
         guard let original = originalCatWindowFrame else {
-            setCatState(sleepAfterOverlay ? .sleeping : .idle)
-            sleepAfterOverlay = false
+            setCatState(.idle)
             return
         }
         scaleTimer?.invalidate()
@@ -1212,8 +1217,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 timer.invalidate()
                 self.catWindow.setFrame(original, display: true)
                 self.originalCatWindowFrame = nil
-                self.setCatState(self.sleepAfterOverlay ? .sleeping : .idle)
-                self.sleepAfterOverlay = false
+                self.setCatState(.idle)
                 return
             }
             let t = CGFloat(step) / CGFloat(steps)
@@ -1392,7 +1396,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "Delete Reminder..." : "删除提醒...")
         alert.addButton(withTitle: en ? "Cancel" : "取消")
 
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         let idx = response.rawValue - 1000
         if idx < items.count {
             editReminderDialog(items[idx])
@@ -1425,7 +1429,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         alert.accessoryView = container
-        if alert.runModal() == .alertFirstButtonReturn {
+        if runAlertFront(alert) == .alertFirstButtonReturn {
             var updated = item
             updated.name = fields[0].stringValue
             updated.shortMessage = fields[1].stringValue
@@ -1448,7 +1452,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         alert.addButton(withTitle: en ? "Cancel" : "取消")
 
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         let idx = response.rawValue - 1000
         if idx < items.count {
             settings.removeReminder(id: items[idx].id)
@@ -1482,7 +1486,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         alert.accessoryView = container
-        if alert.runModal() == .alertFirstButtonReturn {
+        if runAlertFront(alert) == .alertFirstButtonReturn {
             let name = fields[0].stringValue
             guard !name.isEmpty else { return }
             let item = ReminderItem(
@@ -1575,7 +1579,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         container.addSubview(snoozeCheck)
 
         alert.accessoryView = container
-        if alert.runModal() == .alertFirstButtonReturn {
+        if runAlertFront(alert) == .alertFirstButtonReturn {
             let name = nameField.stringValue
             guard !name.isEmpty else { return }
             let hour = max(0, min(23, Int(hourField.stringValue) ?? 9))
@@ -1619,7 +1623,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "Delete Alarm..." : "删除闹钟...")
         alert.addButton(withTitle: en ? "Cancel" : "取消")
 
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         let idx = response.rawValue - 1000
         if idx < items.count {
             editAlarmDialog(items[idx])
@@ -1695,7 +1699,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         container.addSubview(snoozeCheck)
 
         alert.accessoryView = container
-        if alert.runModal() == .alertFirstButtonReturn {
+        if runAlertFront(alert) == .alertFirstButtonReturn {
             var updated = alarm
             updated.name = nameField.stringValue
             updated.message = msgField.stringValue
@@ -1727,7 +1731,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         alert.addButton(withTitle: en ? "Cancel" : "取消")
 
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         let idx = response.rawValue - 1000
         if idx < items.count {
             settings.removeAlarm(id: items[idx].id)
@@ -1741,17 +1745,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateFocusMenuBar() {
         guard let button = statusItem?.button else { return }
         let duty = DutyManager.shared
+        let title: String
         if let session = focusManager.currentSession {
             let sec = max(0, Int(Date().timeIntervalSince(session.start)))
             let clock = String(format: "%02d:%02d", sec / 60, sec % 60)
-            button.title = " 🎯\(clock)"
+            title = " 🎯\(clock)"
         } else if duty.isOnBreak {
-            button.title = " ☕️"
+            title = " ☕️"
         } else if duty.isOnDuty {
-            button.title = " ⏱" + compactCoarseHours(todayActiveMinutes())
+            title = " ⏱" + compactCoarseHours(todayActiveMinutes())
         } else {
-            button.title = ""
+            title = ""
         }
+        // Assigning button.title redraws the status item; skip when unchanged
+        if button.title != title { button.title = title }
     }
 
     private func compactCoarseHours(_ minutes: Int) -> String {
@@ -1794,7 +1801,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         container.addSubview(noteField)
 
         alert.accessoryView = container
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
 
         var planned: Int?
         if let custom = Int(customField.stringValue), custom > 0 {
@@ -2379,7 +2386,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: en ? "Clock in" : "上班打卡")
         }
         alert.addButton(withTitle: en ? "Cancel" : "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return false }
         duty.clockIn()
         return true
     }
@@ -2394,7 +2401,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = en ? "Clock in again? This counts as reopening after your final clock-out." : "重新上班吗？这会记为「宣布下班后又开工」。"
             alert.addButton(withTitle: en ? "Clock in" : "重新上班")
             alert.addButton(withTitle: en ? "Cancel" : "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
         }
         duty.clockIn()
         playRandomSound()
@@ -2421,7 +2428,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         noteField.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         container.addSubview(noteField)
         alert.accessoryView = container
-        _ = alert.runModal()
+        _ = runAlertFront(alert)
         let idx = max(0, min(popup.indexOfSelectedItem, WorkKind.allCases.count - 1))
         return (WorkKind.allCases[idx], noteField.stringValue)
     }
@@ -2464,7 +2471,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "Stepping out (may return)" : "暂时下班（可能还回来）")
         alert.addButton(withTitle: en ? "Cancel" : "取消")
         let isFinal: Bool
-        switch alert.runModal() {
+        switch runAlertFront(alert) {
         case .alertFirstButtonReturn: isFinal = true
         case .alertSecondButtonReturn: isFinal = false
         default: return
@@ -2475,15 +2482,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         duty.clockOut(final: isFinal)
         refreshMenu()
         updateFocusMenuBar()
+        playRandomSound()
+        if !isReminding { setCatState(.sleeping) }
         if isFinal {
-            // 收工仪式: the one moment that keeps the big animation
-            sleepAfterOverlay = true
-            let text = en ? "🌙 Done for today: \(formatMinutes(active))" : "🌙 收工！今天工作 \(formatMinutes(active))"
-            showFocusOverlay(text: text, buttonTitle: en ? "Off duty!" : "下班！")
-            if isReminding == false { sleepAfterOverlay = false; setCatState(.sleeping) }
-        } else {
-            playRandomSound()
-            if !isReminding { setCatState(.sleeping) }
+            // 收工: show today's report instead of an animation
+            statsSegment?.selectedSegment = 0
+            openWorkStats()
         }
     }
 
@@ -2494,7 +2498,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
     }
 
-    private func checkIdleAndOverwork() {
+    private func checkIdleState() {
         let duty = DutyManager.shared
         guard duty.isOnDuty else {
             idleCandidateStart = nil
@@ -2531,20 +2535,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 promptBreakActivity(minutes: breakMin)
             }
         }
-
-        // continuous-online nudge every 2h of unbroken stretch
-        if !duty.isOnBreak, let stretch = duty.stretchStart {
-            if lastOverworkStretchStart != stretch {
-                lastOverworkStretchStart = stretch
-                overworkNotifiedMark = 0
-            }
-            let stretchMin = Int(Date().timeIntervalSince(stretch) / 60)
-            let mark = stretchMin / 120
-            if mark > overworkNotifiedMark && stretchMin >= 120 {
-                overworkNotifiedMark = mark
-                notifyOverwork(hours: mark * 2)
-            }
-        }
     }
 
     private func promptBreakActivity(minutes: Int) {
@@ -2561,7 +2551,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "Resume from now" : "现在回来工作")
         alert.addButton(withTitle: en ? "Still on break" : "还在休息")
         let duty = DutyManager.shared
-        switch alert.runModal() {
+        switch runAlertFront(alert) {
         case .alertFirstButtonReturn:
             duty.convertOpenBreakToWork()
         case .alertSecondButtonReturn:
@@ -2585,7 +2575,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = en ? "Count it as a break, or were you still working (waiting, reading)?" : "这段算休息，还是其实在工作（等模型、看材料）？"
         alert.addButton(withTitle: en ? "It was a break" : "算休息")
         alert.addButton(withTitle: en ? "I was working" : "在工作")
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         guard response == .alertFirstButtonReturn else { return }
         let duty = DutyManager.shared
         if focusManager.currentSession != nil {
@@ -2620,7 +2610,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "It was a break, I'm back" : "算休息，我回来了")
         alert.addButton(withTitle: en ? "Still working" : "还在工作")
         let duty = DutyManager.shared
-        switch alert.runModal() {
+        switch runAlertFront(alert) {
         case .alertFirstButtonReturn:
             if focusManager.currentSession != nil {
                 _ = focusManager.stop(at: start)
@@ -2654,19 +2644,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateFocusMenuBar()
     }
 
-    private func notifyOverwork(hours: Int) {
-        let en = L == .english
-        let suggestions = en
-            ? ["drink some water", "stand up and stretch", "look out the window", "pet the cat", "walk for 2 minutes"]
-            : ["喝口水", "站起来伸个懒腰", "看看窗外", "摸摸猫", "走两分钟"]
-        let pick = suggestions.randomElement() ?? ""
-        let text = en
-            ? "🔥 \(hours)h continuously online — step away for 2 min: \(pick)?"
-            : "🔥 已经连续在线 \(hours) 小时了——离开 2 分钟：\(pick)？"
-        let pseudo = ReminderItem(id: UUID(), name: "overwork", shortMessage: text, urgentMessage: text, intervalMinutes: 0, enabled: true)
-        guard let strength = settings.globalMode.strength else { return }
-        showReminder(pseudo, strength: strength)
-    }
 
     private func checkStaleDutyOnLaunch() {
         let duty = DutyManager.shared
@@ -2694,7 +2671,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             : "当天 \(timeFmt.string(from: stale.onDuty)) 上班，没有记录下班时间。"
         alert.addButton(withTitle: en ? "Use last session end (\(timeFmt.string(from: fallback)))" : "用最后一段工作结束时间（\(timeFmt.string(from: fallback))）")
         alert.addButton(withTitle: en ? "Set time manually..." : "手动输入...")
-        let response = alert.runModal()
+        let response = runAlertFront(alert)
         if response == .alertFirstButtonReturn {
             duty.close(id: stale.id, at: fallback, inferred: true)
         } else {
@@ -2705,7 +2682,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let field = NSTextField(string: timeFmt.string(from: fallback))
             field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
             manual.accessoryView = field
-            if manual.runModal() == .alertFirstButtonReturn,
+            if runAlertFront(manual) == .alertFirstButtonReturn,
                let parsed = parseHHMM(field.stringValue) {
                 // HH:mm within the logical workday: times before 5am belong to the next calendar day
                 let midnight = cal.startOfDay(for: staleWindow.start)
@@ -2755,7 +2732,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         endField.frame = NSRect(x: 210, y: 34, width: 70, height: 24)
         container.addSubview(endField)
         alert.accessoryView = container
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
         settings.workWindowEnabled = enableCheck.state == .on
         if let v = parseHHMM(startField.stringValue) { settings.workWindowStart = v }
         if let v = parseHHMM(endField.stringValue) { settings.workWindowEnd = v }
@@ -2780,7 +2757,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = en ? "Your work window has started. Clock in only if you confirm." : "到了你设定的工作时间窗。确认才会记录上班。"
             alert.addButton(withTitle: en ? "Clock in" : "上班打卡")
             alert.addButton(withTitle: en ? "Not yet" : "先不")
-            if alert.runModal() == .alertFirstButtonReturn {
+            if runAlertFront(alert) == .alertFirstButtonReturn {
                 duty.clockIn()
                 refreshMenu()
                 updateFocusMenuBar()
