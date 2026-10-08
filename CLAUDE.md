@@ -45,10 +45,12 @@ DeskPet/
     └── paw_print/          # 爪印
 
 ~/Library/Application Support/DeskPet/Skins/<name>/   # 外部皮肤（不入仓库，无需重新编译）
+    ├── skin.json           # 可选：aliases（自有文件夹名 → 核心状态）+ extras（额外动作参数）
     ├── idle/               # 必需：至少一个 idle 帧，否则皮肤菜单不列出
-    ├── walk_right/ ...     # 其余文件夹同 Sprites/ 布局，可省略（缺的状态回退 Unicode 猫 / 不触发）
+    ├── lying_down/ walk_left/ walk_right/ reminder/ dragged/ attacking/   # 核心状态，可省略
     ├── icon/0.png          # 可选，缺则用 default 的
-    └── paw_print/0.png     # 可选，缺则用 default 的
+    ├── paw_print/0.png     # 可选，缺则用 default 的
+    └── <其他任意文件夹>/    # 额外动作：待机时随机播放（coding/、loading/ …）
 ```
 
 ## 当前功能
@@ -58,10 +60,7 @@ DeskPet/
 - **趴下** → 闲置 ~25s 后趴下，支持正面/侧面动作组
 - **睡觉** → 趴着 ~25s 后入睡，复用 lying_down sprite + 代码叠加浮动 zzZ 动画
 - **走路** → 侧面视角像素猫，留爪印，每次随机速度 + 加速/减速曲线
-- **玩耍** → 随机从 idle 触发，玩球动画，~15s 后恢复（仅当 Sprites/playing/ 有素材时触发）
-- **追尾巴** → 随机从 idle 触发，原地转圈追尾巴，~10s 后恢复（仅当 Sprites/chasing_tail/ 有素材时触发）
-- **翻肚皮** → 随机从 idle 触发，猫咪翻身露肚皮，~15s 后恢复（仅当 Sprites/belly_up/ 有素材时触发）
-- **舔毛** → 随机从 idle 触发，舔爪子/舔毛，~20s 后恢复（仅当 Sprites/grooming/ 有素材时触发）
+- **额外动作（皮肤定义）** → 随机从 idle 触发，播放皮肤里任意非核心文件夹的帧，到时长后恢复 idle。内置皮肤通过 `Sprites/skin.json` 提供四个：玩耍 playing（权重3/15s/0.5s 帧/左右小碎步）、追尾巴 chasing_tail（2/10s/0.25s）、翻肚皮 belly_up（2/15s/0.6s）、舔毛 grooming（3/20s/0.7s）
 - **提醒** → 像素猫提醒动画
 - **被拎** → 拖拽时窗口拉高 1.3x，支持多动作组（正面/侧面）
 - **攻击** → 点击猫咪 5-15 次（随机阈值）后挥爪攻击动画，~2.5s 后恢复（无素材时回退显示 "!"）
@@ -155,12 +154,19 @@ DeskPet/
 - `CatFrames.listSkins()` = default + 所有含 `idle/` 帧的外部文件夹；`ensureSkinsRootDir()` 建目录
 - 每皮肤 `icon/0.png`、`paw_print/0.png` 可选，缺则回退 default 皮肤
 - 菜单「皮肤 / Skin」子菜单：列出皮肤 + 勾选当前 + 「打开皮肤文件夹…」（创建并在 Finder 中显示）；子菜单每次打开时重新扫描文件夹，放入新皮肤无需重启
+- **两层动作库**（skin.json，可选）：
+  - 第 1 层核心状态固定在代码里（`CatFrames.coreFolderNames`：idle / lying_down / walk_left / walk_right / reminder / dragged / attacking / clicked），皮肤按文件夹名提供；`"aliases": {"sleep": "lying_down", "celebrate": "reminder"}` 让皮肤保留自己的文件夹名（规范名存在且有帧时优先，否则找指向它的 alias）；缺的核心文件夹按原逻辑回退（hasDedicatedSprites 门控、idle 回退）
+  - 第 2 层额外动作是数据：皮肤根目录下任何非核心、非保留（icon/paw_print/sleeping）、非 alias 源的有帧文件夹自动成为待机随机动作，`CatFrames.extraActions()` 列出；`"extras": {"coding": {"weight": 5, "duration": 15, "frameInterval": 0.5, "wiggle": false}}` 可调（默认 weight 2 / duration 12s / 0.5s 帧 / 不晃；weight 0 = 禁用）。weight 是每 5s 待机 tick 相对概率（走路 = 6），duration 秒后回 idle
+  - 行为循环里没有写死的动作分支：`CatState.custom` + `AppDelegate.currentCustomAction`，`startCustomAction()` → `setCatState(.custom)` 走同一套 group 选择 / 帧加载 / `resizeCatWindow`，所以每个动作可有不同宽高比
+  - 内置 `Sprites/skin.json` 把 playing / chasing_tail / belly_up / grooming 声明为 extras，默认猫行为不变
+  - 「打开皮肤文件夹…」会在 Skins/ 根目录生成 README.txt（`CatFrames.skinsReadme`）说明布局与 skin.json
 - 切换流程 `applySkinChange()`：`CatFrames.clearCache()` → 重载当前状态帧（同 catScaleChanged）→ `resizeCatWindow` 适配新宽高比 → 刷新菜单栏图标/Dock 图标；强提醒放大期间不动窗口
 - **像素风渲染**：`MouseTransparentImageView` 自绘（`wantsUpdateLayer = false`，否则 layer-backed NSImageView 直接把图塞进 layer 忽略插值）：源图像素长边 < 目标显示像素时用 `.none`（nearest-neighbor）放大，否则 `.high`；`downsampled()` 只缩不放，小帧原样缓存
 - 第三方角色素材（非开源授权）只放外部皮肤文件夹，**永远不要提交进仓库**；外部皮肤改动不需要 rebuild，内置 `Sprites/` 改动仍需 clean build
 
 ### 自定义素材
 - 放 PNG 到 `Sprites/` 对应文件夹（或外部皮肤文件夹），命名 `0.png, 1.png, 2.png...`（也接受 `00.png` 零填充），app 自动切换为图片动画
+- 新增一个待机动作 = 新建一个文件夹放帧（可选在 skin.json 的 extras 里调权重/时长），不用改代码
 - `Sprites/icon/0.png` 替换图标，需用 sips 生成全套尺寸到 Assets.xcassets
 - **动作组**：在状态文件夹内创建子文件夹，每个子文件夹为一个动作组。切换状态时随机选择一个动作组播放。兼容旧的扁平布局
 - **注意**：内置 `Sprites/` 添加新素材后必须 clean build（Cmd+Shift+K），增量 build 不会同步新资源文件；外部皮肤文件夹不需要 rebuild
@@ -199,11 +205,11 @@ DeskPet/
 
 ### 行为循环
 - 5 秒 tick，idle → lyingDown → sleeping（+zzZ）→ idle 循环
-- 从 idle 状态随机触发：走路(~10%)、玩耍(~5%)、追尾巴(~3%)、翻肚皮(~3%)、舔毛(~5%)
+- 从 idle 状态随机触发：走路(权重 6)、冲刺(2)、换屏(1) + 皮肤 extras（内置：playing 3 / chasing_tail 2 / belly_up 2 / grooming 3）；每 tick 总体 1/8 概率动起来，再按权重分配
 - 走路每次随机速度（2.5~8 pts/step）+ ease-in-out 加减速曲线
-- 玩耍 ~15s 后自动恢复 idle，追尾巴 ~10s 后自动恢复，舔毛 ~20s 后自动恢复
+- 额外动作进入 `CatState.custom`，`currentCustomAction` 记文件夹名，`customActionEndsAt`（duration ±20%）到点自动回 idle
 - 超级免打扰模式下猫直接进入 sleeping
-- 拖拽、提醒和攻击状态下行为循环暂停
+- 拖拽、提醒和攻击状态下行为循环暂停；custom 动作中只检查是否到时
 
 ### 点击攻击
 - 每轮设定随机阈值 5-15 次点击

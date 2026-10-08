@@ -14,6 +14,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var catState: CatState = .idle
     private var frameIndex = 0
     private var currentSpriteGroup: String?
+    // Skin-defined extra action while catState == .custom (see CatFrames.extraActions)
+    private var currentCustomAction: CatFrames.ExtraAction?
+    private var customActionEndsAt: Date?
+    private var currentActionName: String? { currentCustomAction?.name }
     private var zzzLabel: NSTextField!
     private var zzzTimer: Timer?
     private var exclamationLabel: NSTextField!
@@ -446,8 +450,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkForPNGSprites() {
-        currentSpriteGroup = CatFrames.randomGroup(for: .idle)
-        if let frames = CatFrames.pngFrames(for: .idle, group: currentSpriteGroup), !frames.isEmpty {
+        currentSpriteGroup = CatFrames.randomGroup(for: .idle, action: currentActionName)
+        if let frames = CatFrames.pngFrames(for: .idle, group: currentSpriteGroup, action: currentActionName), !frames.isEmpty {
             usingPNG = true
             catTextField.isHidden = true
             catImageView.isHidden = false
@@ -503,16 +507,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .dragged: interval = 0.3
         case .clicked: interval = 0.4
         case .attacking: interval = 0.2
-        case .playing: interval = 0.5
-        case .chasingTail: interval = 0.25
-        case .bellyUp: interval = 0.6
-        case .grooming: interval = 0.7
+        case .custom: interval = currentCustomAction?.frameInterval ?? 0.5
         default: interval = 0.6
         }
 
         animTimer = commonTimer(interval, repeats: true) { [weak self] timer in
             guard let self = self else { timer.invalidate(); return }
-            if self.usingPNG, let pf = CatFrames.pngFrames(for: self.catState, group: self.currentSpriteGroup), !pf.isEmpty {
+            if self.usingPNG, let pf = CatFrames.pngFrames(for: self.catState, group: self.currentSpriteGroup, action: self.currentActionName), !pf.isEmpty {
                 let nextFrame = self.frameIndex + 1
                 if self.catState == .attacking && nextFrame >= pf.count {
                     timer.invalidate()
@@ -541,10 +542,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setCatState(_ state: CatState) {
         guard catState != state else { return }
+        if state != .custom {
+            currentCustomAction = nil
+            customActionEndsAt = nil
+        }
         catState = state
         frameIndex = 0
-        currentSpriteGroup = CatFrames.randomGroup(for: state)
-        if usingPNG, let pf = CatFrames.pngFrames(for: state, group: currentSpriteGroup), !pf.isEmpty {
+        currentSpriteGroup = CatFrames.randomGroup(for: state, action: currentActionName)
+        if usingPNG, let pf = CatFrames.pngFrames(for: state, group: currentSpriteGroup, action: currentActionName), !pf.isEmpty {
             catImageView.image = pf[0]
             if state != .dragged {
                 resizeCatWindow(for: pf[0])
@@ -557,7 +562,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             stopZzzAnimation()
         }
-        if state == .playing {
+        if state == .custom && currentCustomAction?.wiggle == true {
             startPlayWiggle()
         } else {
             stopPlayWiggle()
@@ -603,7 +608,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         playWiggleTimer?.invalidate()
         guard settings.walkingEnabled else { return }
         playWiggleTimer = commonTimer(0.7, repeats: true) { [weak self] _ in
-            guard let self = self, self.catState == .playing, self.settings.walkingEnabled,
+            guard let self = self, self.catState == .custom, self.settings.walkingEnabled,
                   let screen = NSScreen.main else { return }
             let vis = screen.visibleFrame
             let catSize = self.catWindow.frame.size
@@ -648,25 +653,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             self.idleCounter += 1
 
-            // Auto-end random activities
-            if self.catState == .playing && self.idleCounter >= Int.random(in: 4...6) {
-                self.idleCounter = 0
-                self.setCatState(.idle)
-                return
-            }
-            if self.catState == .chasingTail && self.idleCounter >= Int.random(in: 3...5) {
-                self.idleCounter = 0
-                self.setCatState(.idle)
-                return
-            }
-            if self.catState == .bellyUp && self.idleCounter >= Int.random(in: 4...7) {
-                self.idleCounter = 0
-                self.setCatState(.idle)
-                return
-            }
-            if self.catState == .grooming && self.idleCounter >= Int.random(in: 5...8) {
-                self.idleCounter = 0
-                self.setCatState(.idle)
+            // Auto-end skin-defined extra actions once their duration is up
+            if self.catState == .custom {
+                if let end = self.customActionEndsAt, Date() >= end {
+                    self.idleCounter = 0
+                    self.setCatState(.idle)
+                }
                 return
             }
 
@@ -677,17 +669,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     actions.append((6, { self.walkToRandomSpot() }))
                     actions.append((2, { self.suddenRush() }))
                 }
-                if CatFrames.hasDedicatedSprites(for: .playing) {
-                    actions.append((3, { self.setCatState(.playing) }))
-                }
-                if CatFrames.hasDedicatedSprites(for: .chasingTail) {
-                    actions.append((2, { self.setCatState(.chasingTail) }))
-                }
-                if CatFrames.hasDedicatedSprites(for: .bellyUp) {
-                    actions.append((2, { self.setCatState(.bellyUp) }))
-                }
-                if CatFrames.hasDedicatedSprites(for: .grooming) {
-                    actions.append((3, { self.setCatState(.grooming) }))
+                // Skin-defined extras (built-in skin: playing / chasing_tail /
+                // belly_up / grooming via Sprites/skin.json)
+                for extra in CatFrames.extraActions() {
+                    actions.append((extra.weight, { self.startCustomAction(extra) }))
                 }
                 if !actions.isEmpty {
                     let totalWeight = actions.reduce(0) { $0 + $1.weight }
@@ -723,6 +708,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
+    }
+
+    private func startCustomAction(_ extra: CatFrames.ExtraAction) {
+        currentCustomAction = extra
+        customActionEndsAt = Date().addingTimeInterval(extra.duration * Double.random(in: 0.8...1.2))
+        // setCatState picks the action group, loads the folder's frames and
+        // re-runs resizeCatWindow, so each extra gets its own aspect ratio
+        setCatState(.custom)
     }
 
     // MARK: - Walking
@@ -2832,7 +2825,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settings.catScale = sender.doubleValue
         // Cached frames were downsampled for the old scale; re-decode at the new one
         CatFrames.clearCache()
-        if usingPNG, let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup), !pf.isEmpty {
+        if usingPNG, let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup, action: currentActionName), !pf.isEmpty {
             resizeCatWindow(for: pf[0])
         }
     }
@@ -2874,9 +2867,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // another skin may have a different aspect ratio (or no PNGs at all).
     private func applySkinChange() {
         CatFrames.clearCache()
-        currentSpriteGroup = CatFrames.randomGroup(for: catState)
+        if catState == .custom {
+            idleCounter = 0
+            setCatState(.idle)
+        }
+        currentSpriteGroup = CatFrames.randomGroup(for: catState, action: currentActionName)
         frameIndex = 0
-        if let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup), !pf.isEmpty {
+        if let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup, action: currentActionName), !pf.isEmpty {
             usingPNG = true
             catTextField.isHidden = true
             catImageView.isHidden = false

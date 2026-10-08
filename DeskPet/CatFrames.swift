@@ -25,9 +25,69 @@ struct CatFrames {
     @discardableResult
     static func ensureSkinsRootDir() -> String {
         let dir = skinsRootDir
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let readme = dir + "/README.txt"
+        if !fm.fileExists(atPath: readme) {
+            try? skinsReadme.write(toFile: readme, atomically: true, encoding: .utf8)
+        }
         return dir
     }
+
+    static let skinsReadme = """
+    DeskPet Skins
+    =============
+
+    Each subfolder here is one skin. Pick it from the menu bar: Skin > <folder name>.
+    Nothing here is part of the app, so you can drop in artwork you are not
+    allowed to redistribute. No rebuild or restart is needed.
+
+    LAYOUT
+    ------
+        <skin name>/
+          skin.json            optional, see below
+          idle/                REQUIRED - the skin is only listed if idle/ has frames
+          lying_down/          lying down; sleeping reuses it (the app overlays zzZ)
+          walk_left/           side view walking left
+          walk_right/          side view walking right
+          reminder/            reminder / alert pose
+          dragged/             picked up by the mouse
+          attacking/           claw swipe after many clicks (falls back to "!")
+          icon/0.png           optional, menu bar + Dock icon
+          paw_print/0.png      optional, footprint while walking
+          <anything else>/     EXTRA ACTIONS - played at random while idle
+
+    Frames are 0.png, 1.png, 2.png ... (00.png / 000.png also work), up to 64
+    per folder. A folder may instead hold subfolders ("action groups"), each
+    with its own 0.png, 1.png ...; one group is picked at random each time.
+    Any missing core folder falls back the way the built-in cat does.
+    Small pixel-art frames are upscaled with crisp nearest-neighbor.
+
+    skin.json (optional)
+    --------------------
+        {
+          "aliases": {
+            "sleep": "lying_down",      // your folder name -> core state it provides
+            "celebrate": "reminder",
+            "peek": "dragged",
+            "running_left": "walk_left"
+          },
+          "extras": {
+            "coding":  { "weight": 5, "duration": 15, "frameInterval": 0.5 },
+            "loading": { "weight": 3, "duration": 10, "wiggle": true },
+            "unused":  { "weight": 0 }
+          }
+        }
+
+    - Core states: idle, lying_down, walk_left, walk_right, reminder, dragged, attacking.
+    - Every other folder with frames is an extra action even without skin.json
+      (defaults: weight 2, duration 12 s, 0.5 s per frame, no wiggle).
+    - weight: relative chance per 5-second idle tick (walking around is 6). 0 disables.
+    - duration: seconds before the cat returns to idle (+/- 20% jitter).
+    - frameInterval: seconds per frame.
+    - wiggle: shuffle a little left/right while the action plays.
+    - Folders named in "aliases" are core states, never extras.
+    """
 
     /// Directory of the skin currently selected in settings. Falls back to the
     /// built-in skin when the external folder has gone missing.
@@ -50,14 +110,29 @@ struct CatFrames {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: skinsRootDir) else { return skins }
         for name in names.sorted() where !name.hasPrefix(".") && name != defaultSkinName {
-            let idleDir = "\(skinsRootDir)/\(name)/idle"
+            let dir = "\(skinsRootDir)/\(name)"
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: idleDir, isDirectory: &isDir), isDir.boolValue else { continue }
-            if hasFrames(in: idleDir) {
+            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
+            // idle/ may be provided under another name via skin.json aliases
+            if resolveCoreDir(base: dir, canonical: "idle") != nil {
                 skins.append(name)
             }
         }
         return skins
+    }
+
+    /// Folder with frames for core state `canonical` inside skin `base`:
+    /// the canonical folder itself, else a skin.json alias that targets it.
+    private static func resolveCoreDir(base: String, canonical: String) -> String? {
+        let direct = "\(base)/\(canonical)"
+        if hasFrames(in: direct) { return direct }
+        if let aliases = manifest(for: base).aliases {
+            for (folder, target) in aliases.sorted(by: { $0.key < $1.key }) where target == canonical {
+                let candidate = "\(base)/\(folder)"
+                if hasFrames(in: candidate) { return candidate }
+            }
+        }
+        return nil
     }
 
     // Uncached existence check (listSkins runs on menu open; avoid decoding)
@@ -69,6 +144,110 @@ struct CatFrames {
             if framePath(in: "\(dir)/\(name)", index: 0) != nil { return true }
         }
         return false
+    }
+
+    // MARK: - Skin manifest (skin.json) — two-layer action library
+    //
+    // Layer 1, core states, are fixed in code (coreFolderNames) and a skin
+    // provides them by folder name, or maps its own folder names onto them
+    // via "aliases": {"sleep": "lying_down"}.
+    // Layer 2, extras, are data: every other folder with frames becomes a
+    // random idle-time action, optionally tuned under "extras".
+
+    struct ExtraAction {
+        let name: String                 // folder name under the skin root
+        let weight: Int                  // relative chance per idle tick (walking = 6)
+        let duration: TimeInterval       // seconds before returning to idle
+        let frameInterval: TimeInterval  // seconds per frame
+        let wiggle: Bool                 // shuffle left/right while playing (like the built-in "playing")
+    }
+
+    private struct SkinManifest: Decodable {
+        struct Extra: Decodable {
+            var weight: Double?
+            var duration: Double?
+            var frameInterval: Double?
+            var wiggle: Bool?
+        }
+        var aliases: [String: String]?
+        var extras: [String: Extra]?
+    }
+
+    static let coreFolderNames: Set<String> = [
+        "idle", "lying_down", "walk_left", "walk_right", "reminder", "dragged", "attacking", "clicked",
+    ]
+    // Not actions: single-image assets and the legacy (empty) sleeping folder
+    private static let reservedFolderNames: Set<String> = ["icon", "paw_print", "sleeping"]
+
+    private static var manifestCache: [String: SkinManifest] = [:]
+    private static var extrasCache: [String: [ExtraAction]] = [:]
+    private static var stateDirCache: [String: String] = [:]
+
+    private static func manifest(for skinDir: String) -> SkinManifest {
+        if let m = manifestCache[skinDir] { return m }
+        var m = SkinManifest()
+        let path = skinDir + "/skin.json"
+        if let data = FileManager.default.contents(atPath: path) {
+            do {
+                m = try JSONDecoder().decode(SkinManifest.self, from: data)
+            } catch {
+                NSLog("DeskPet: ignoring invalid skin.json at %@: %@", path, "\(error)")
+            }
+        }
+        manifestCache[skinDir] = m
+        return m
+    }
+
+    /// Idle-time actions the active skin offers: every top-level folder with
+    /// frames that is neither a core state, a reserved folder, nor an alias
+    /// source. Defaults: weight 2, duration 12s, 0.5s/frame, no wiggle.
+    /// weight 0 in skin.json disables a folder.
+    static func extraActions() -> [ExtraAction] {
+        guard let base = spritesDir else { return [] }
+        if let cached = extrasCache[base] { return cached }
+        let m = manifest(for: base)
+        let aliasSources = Set(m.aliases?.keys.map { $0 } ?? [])
+        let fm = FileManager.default
+        var result: [ExtraAction] = []
+        if let names = try? fm.contentsOfDirectory(atPath: base) {
+            for name in names.sorted() where !name.hasPrefix(".") {
+                if coreFolderNames.contains(name) || reservedFolderNames.contains(name) || aliasSources.contains(name) {
+                    continue
+                }
+                let dir = "\(base)/\(name)"
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue, hasFrames(in: dir) else { continue }
+                let spec = m.extras?[name]
+                let weight = Int((spec?.weight ?? 2).rounded())
+                guard weight > 0 else { continue }
+                result.append(ExtraAction(
+                    name: name,
+                    weight: weight,
+                    duration: max(1, spec?.duration ?? 12),
+                    frameInterval: max(0.05, spec?.frameInterval ?? 0.5),
+                    wiggle: spec?.wiggle ?? false
+                ))
+            }
+        }
+        extrasCache[base] = result
+        return result
+    }
+
+    /// Directory holding frames for `state` (or for the custom action
+    /// `action` when state == .custom). Core states resolve to their canonical
+    /// folder, else to a skin.json alias folder that targets it.
+    private static func frameDir(for state: CatState, action: String?) -> String? {
+        guard let base = spritesDir else { return nil }
+        if state == .custom {
+            guard let action = action else { return nil }
+            return "\(base)/\(action)"
+        }
+        let canonical = folderName(for: state)
+        let key = "\(base)|\(canonical)"
+        if let cached = stateDirCache[key] { return cached }
+        let dir = resolveCoreDir(base: base, canonical: canonical) ?? "\(base)/\(canonical)"
+        stateDirCache[key] = dir
+        return dir
     }
 
     // MARK: - PNG Loading
@@ -83,10 +262,7 @@ struct CatFrames {
         case .dragged: return "dragged"
         case .clicked: return "clicked"
         case .attacking: return "attacking"
-        case .playing: return "playing"
-        case .chasingTail: return "chasing_tail"
-        case .bellyUp: return "belly_up"
-        case .grooming: return "grooming"
+        case .custom: return "idle"  // real folder comes from the action name
         }
     }
 
@@ -112,6 +288,9 @@ struct CatFrames {
         frameCache.removeAll()
         groupsCache.removeAll()
         pawPrintCache = nil
+        manifestCache.removeAll()
+        extrasCache.removeAll()
+        stateDirCache.removeAll()
     }
 
     // Only shrinks: a frame already at or below the target (pixel-art skins
@@ -168,9 +347,8 @@ struct CatFrames {
         return result
     }
 
-    static func actionGroups(for state: CatState) -> [String] {
-        guard let base = spritesDir else { return [] }
-        let dir = "\(base)/\(folderName(for: state))"
+    static func actionGroups(for state: CatState, action: String? = nil) -> [String] {
+        guard let dir = frameDir(for: state, action: action) else { return [] }
         if let cached = groupsCache[dir] { return cached }
         let fm = FileManager.default
         var groups: [String] = []
@@ -191,15 +369,14 @@ struct CatFrames {
         return sorted
     }
 
-    static func pngFrames(for state: CatState, group: String? = nil) -> [NSImage]? {
-        guard let base = spritesDir else { return nil }
-        let dir = "\(base)/\(folderName(for: state))"
+    static func pngFrames(for state: CatState, group: String? = nil, action: String? = nil) -> [NSImage]? {
+        guard let dir = frameDir(for: state, action: action) else { return nil }
 
         if let group = group {
             if let frames = loadFrames(from: "\(dir)/\(group)") { return frames }
         }
 
-        let groups = actionGroups(for: state)
+        let groups = actionGroups(for: state, action: action)
         if !groups.isEmpty {
             let picked = groups[Int.random(in: 0..<groups.count)]
             if let frames = loadFrames(from: "\(dir)/\(picked)") { return frames }
@@ -210,21 +387,20 @@ struct CatFrames {
         if state == .clicked {
             return pngFrames(for: .reminder) ?? pngFrames(for: .idle)
         }
-        if state == .attacking || state == .playing || state == .chasingTail || state == .bellyUp || state == .grooming {
+        if state == .attacking || state == .custom {
             return pngFrames(for: .idle)
         }
         return nil
     }
 
-    static func randomGroup(for state: CatState) -> String? {
-        let groups = actionGroups(for: state)
+    static func randomGroup(for state: CatState, action: String? = nil) -> String? {
+        let groups = actionGroups(for: state, action: action)
         guard !groups.isEmpty else { return nil }
         return groups[Int.random(in: 0..<groups.count)]
     }
 
     static func hasDedicatedSprites(for state: CatState) -> Bool {
-        guard let base = spritesDir else { return false }
-        let dir = "\(base)/\(folderName(for: state))"
+        guard let dir = frameDir(for: state, action: nil) else { return false }
         if loadFrames(from: dir) != nil { return true }
         let groups = actionGroups(for: state)
         return !groups.isEmpty
@@ -265,10 +441,7 @@ struct CatFrames {
         case .dragged: return dragged
         case .clicked: return clicked
         case .attacking: return attacking
-        case .playing: return playing
-        case .chasingTail: return chasingTail
-        case .bellyUp: return bellyUp
-        case .grooming: return grooming
+        case .custom: return idle
         }
     }
 
@@ -523,130 +696,6 @@ struct CatFrames {
  ( >`< )つ≡
   > ^ <
   |   |/
-(_|   |_)
-""",
-    ]
-
-    static let playing: [String] = [
-"""
-  /\\_/\\   o
- ( ^.^ ) /
-  > ^ </
- /|   |\\
-(_|   |_)
-""",
-"""
-  /\\_/\\
- ( ^o^ )  o
-  > ^ <  /
- /|   |\\
-(_|   |_)
-""",
-"""
-  /\\_/\\ o
- ( ^.^ )/
-  > ^ <
- /|   |\\
-(_|   |_)
-""",
-"""
-  /\\_/\\
- ( >w< )
-  > ^ <  o
- /|   |\\ |
-(_|   |_)
-""",
-    ]
-
-    static let chasingTail: [String] = [
-"""
-  /\\_/\\
- ( @.@ )~
-  > ^ <
- /|   |\\
-(_|   |_)
-""",
-"""
-     /\\_/\\
-  ~-( @.@ )
-     > ^ <
-    /|   |\\
-   (_|   |_)
-""",
-"""
-  /\\_/\\
- ( @o@ )-~
-  > ^ <
- /|   |\\
-(_|   |_)
-""",
-"""
-       /\\_/\\
-  ~~( @.@ )
-      > ^ <
-     /|   |\\
-    (_|   |_)
-""",
-    ]
-
-    static let bellyUp: [String] = [
-"""
-         /\\_/\\
-    ____( ^.^ )
-   |  \\ __ /  |~
-   | /      \\ |
-   |__________|
-""",
-"""
-         /\\_/\\
-    ____( >w< )
-  ~|  \\ __ /  |
-   | /      \\ |
-   |__________|
-""",
-"""
-         /\\_/\\
-    ____( ^o^ )
-   |  \\ __ /  |~
-   | /      \\ |
-   |__________|
-""",
-"""
-         /\\_/\\
-    ____( -.- )
-  ~|  \\ __ /  |
-   | /      \\ |
-   |__________|
-""",
-    ]
-
-    static let grooming: [String] = [
-"""
-  /\\_/\\
- ( -.- )
-  > ^ <
- /| _ |\\
-(_|/ \\|_)
-""",
-"""
-  /\\_/\\
- ( -.-)>
-  > ^ < |
- /|   |\\|
-(_|   |_)
-""",
-"""
-  /\\_/\\
- ( u.u )
-  > ^ <
- /| _ |\\
-(_|/ \\|_)
-""",
-"""
-  /\\_/\\
- (>-.- )
- | > ^ <
- |/|   |\\
 (_|   |_)
 """,
     ]

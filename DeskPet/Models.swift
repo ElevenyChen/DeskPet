@@ -12,10 +12,9 @@ enum CatState: String {
     case dragged
     case clicked
     case attacking
-    case playing
-    case chasingTail
-    case bellyUp
-    case grooming
+    // Skin-defined idle-time action; the folder name lives in
+    // AppDelegate.currentCustomAction (see CatFrames.extraActions()).
+    case custom
 }
 
 struct ReminderItem: Codable, Identifiable {
