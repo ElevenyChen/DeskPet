@@ -76,7 +76,9 @@ struct CatFrames {
             "coding":  { "weight": 5, "duration": 15, "frameInterval": 0.5 },
             "loading": { "weight": 3, "duration": 10, "wiggle": true },
             "unused":  { "weight": 0 }
-          }
+          },
+          "states": { "idle": { "frameInterval": 0.1 } },   // per-core-state frame speed
+          "rendering": "smooth"                              // or "pixel"; omit = automatic
         }
 
     - Core states: idle, lying_down, walk_left, walk_right, reminder, dragged, attacking.
@@ -87,6 +89,10 @@ struct CatFrames {
     - frameInterval: seconds per frame.
     - wiggle: shuffle a little left/right while the action plays.
     - Folders named in "aliases" are core states, never extras.
+    - states: per core state, "frameInterval" in seconds (GIF-derived frames
+      usually want 0.1; the built-in cat uses 0.25-1.0).
+    - rendering: "pixel" forces crisp nearest-neighbor upscaling, "smooth"
+      forces interpolation. Omitted = nearest only when upscaled 2x or more.
     """
 
     /// Directory of the skin currently selected in settings. Falls back to the
@@ -169,8 +175,16 @@ struct CatFrames {
             var frameInterval: Double?
             var wiggle: Bool?
         }
+        struct State: Decodable {
+            var frameInterval: Double?
+        }
         var aliases: [String: String]?
         var extras: [String: Extra]?
+        // Per core-state overrides, e.g. "states": {"idle": {"frameInterval": 0.1}}
+        var states: [String: State]?
+        // "pixel" forces nearest-neighbor upscaling, "smooth" forces interpolation;
+        // omitted = automatic (nearest only when the frame is upscaled ≥ 2×)
+        var rendering: String?
     }
 
     static let coreFolderNames: Set<String> = [
@@ -231,6 +245,23 @@ struct CatFrames {
         }
         extrasCache[base] = result
         return result
+    }
+
+    /// Seconds per frame the skin asks for a core state, if skin.json says so.
+    static func frameInterval(for state: CatState) -> TimeInterval? {
+        guard let base = spritesDir, state != .custom,
+              let v = manifest(for: base).states?[folderName(for: state)]?.frameInterval, v > 0 else { return nil }
+        return max(0.05, v)
+    }
+
+    /// true = force nearest-neighbor, false = force smooth, nil = automatic.
+    static func pixelArtOverride() -> Bool? {
+        guard let base = spritesDir, let r = manifest(for: base).rendering?.lowercased() else { return nil }
+        switch r {
+        case "pixel", "nearest": return true
+        case "smooth", "linear": return false
+        default: return nil
+        }
     }
 
     /// Directory holding frames for `state` (or for the custom action

@@ -4,7 +4,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var catWindow: NSWindow!
     private var catTextField: NSTextField!
-    private var catImageView: NSImageView!
+    private var catImageView: MouseTransparentImageView!
     private var usingPNG = false
     private var bubbleWindow: NSWindow?
     private let reminderManager = ReminderManager.shared
@@ -446,6 +446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         catWindow.orderFrontRegardless()
 
         checkForPNGSprites()
+        catImageView.pixelArtOverride = CatFrames.pixelArtOverride()
         startFrameAnimation()
     }
 
@@ -498,7 +499,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func startFrameAnimation() {
         animTimer?.invalidate()
         frameIndex = 0
-        let interval: TimeInterval
+        var interval: TimeInterval
         switch catState {
         case .sleeping: interval = 0.8
         case .lyingDown: interval = 1.0
@@ -509,6 +510,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .attacking: interval = 0.2
         case .custom: interval = currentCustomAction?.frameInterval ?? 0.5
         default: interval = 0.6
+        }
+        // A skin may run its own frame rate for a core state (skin.json "states")
+        if usingPNG, catState != .custom, !(isRushing && (catState == .walkingLeft || catState == .walkingRight)),
+           let skinInterval = CatFrames.frameInterval(for: catState) {
+            interval = skinInterval
         }
 
         animTimer = commonTimer(interval, repeats: true) { [weak self] timer in
@@ -2895,7 +2901,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 layoutCatContent()
             }
         }
+        catImageView.pixelArtOverride = CatFrames.pixelArtOverride()
         catImageView.needsDisplay = true
+        startFrameAnimation()
         refreshAppIcons()
     }
 

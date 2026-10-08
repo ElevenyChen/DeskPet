@@ -78,6 +78,9 @@ class MouseTransparentImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
     override var wantsUpdateLayer: Bool { false }
+    /// nil = automatic (nearest-neighbor only when upscaling ≥ 2×, i.e. real
+    /// pixel art); skins can force it either way via skin.json "rendering".
+    var pixelArtOverride: Bool? { didSet { needsDisplay = true } }
 
     private func pixelLongEdge(of image: NSImage) -> CGFloat {
         if let rep = image.representations.compactMap({ $0 as? NSBitmapImageRep }).first,
@@ -105,7 +108,7 @@ class MouseTransparentImageView: NSImageView {
 
         let backingScale = window?.backingScaleFactor ?? 2
         let targetPixels = max(w, h) * backingScale
-        let isPixelArt = pixelLongEdge(of: image) < targetPixels
+        let isPixelArt = pixelArtOverride ?? (pixelLongEdge(of: image) * 2 <= targetPixels)
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.imageInterpolation = isPixelArt ? .none : .high
