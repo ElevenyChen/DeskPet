@@ -464,7 +464,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func resizeCatWindow(for image: NSImage) {
         let imgSize = image.size
         guard imgSize.width > 0, imgSize.height > 0 else { return }
-        let scale = CGFloat(settings.catScale)
+        let scale = CGFloat(settings.catScale) * CatFrames.skinScale()
         let baseW: CGFloat = 160
         let baseH: CGFloat = 160
         let aspect = imgSize.width / imgSize.height

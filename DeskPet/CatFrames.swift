@@ -78,7 +78,8 @@ struct CatFrames {
             "unused":  { "weight": 0 }
           },
           "states": { "idle": { "frameInterval": 0.1 } },   // per-core-state frame speed
-          "rendering": "smooth"                              // or "pixel"; omit = automatic
+          "rendering": "smooth",                             // or "pixel"; omit = automatic
+          "scale": 0.6                                       // window size multiplier
         }
 
     - Core states: idle, lying_down, walk_left, walk_right, reminder, dragged, attacking.
@@ -93,6 +94,9 @@ struct CatFrames {
       usually want 0.1; the built-in cat uses 0.25-1.0).
     - rendering: "pixel" forces crisp nearest-neighbor upscaling, "smooth"
       forces interpolation. Omitted = nearest only when upscaled 2x or more.
+    - scale: multiplies the cat window size for this skin (0.2 - 3). Frames that
+      fill their canvas edge to edge look big next to the built-in cat; 0.5-0.7
+      usually matches.
     """
 
     /// Directory of the skin currently selected in settings. Falls back to the
@@ -185,6 +189,9 @@ struct CatFrames {
         // "pixel" forces nearest-neighbor upscaling, "smooth" forces interpolation;
         // omitted = automatic (nearest only when the frame is upscaled ≥ 2×)
         var rendering: String?
+        // Multiplies the cat window size for this skin (0.2 ... 3); frames
+        // that fill their canvas edge-to-edge usually want < 1
+        var scale: Double?
     }
 
     static let coreFolderNames: Set<String> = [
@@ -252,6 +259,12 @@ struct CatFrames {
         guard let base = spritesDir, state != .custom,
               let v = manifest(for: base).states?[folderName(for: state)]?.frameInterval, v > 0 else { return nil }
         return max(0.05, v)
+    }
+
+    /// Window size multiplier the skin asks for (skin.json "scale"), default 1.
+    static func skinScale() -> CGFloat {
+        guard let base = spritesDir, let v = manifest(for: base).scale, v > 0 else { return 1 }
+        return CGFloat(min(3, max(0.2, v)))
     }
 
     /// true = force nearest-neighbor, false = force smooth, nil = automatic.

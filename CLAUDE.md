@@ -159,7 +159,7 @@ DeskPet/
   - 第 2 层额外动作是数据：皮肤根目录下任何非核心、非保留（icon/paw_print/sleeping）、非 alias 源的有帧文件夹自动成为待机随机动作，`CatFrames.extraActions()` 列出；`"extras": {"coding": {"weight": 5, "duration": 15, "frameInterval": 0.5, "wiggle": false}}` 可调（默认 weight 2 / duration 12s / 0.5s 帧 / 不晃；weight 0 = 禁用）。weight 是每 5s 待机 tick 相对概率（走路 = 6），duration 秒后回 idle
   - 行为循环里没有写死的动作分支：`CatState.custom` + `AppDelegate.currentCustomAction`，`startCustomAction()` → `setCatState(.custom)` 走同一套 group 选择 / 帧加载 / `resizeCatWindow`，所以每个动作可有不同宽高比
   - 内置 `Sprites/skin.json` 把 playing / chasing_tail / belly_up / grooming 声明为 extras，默认猫行为不变
-  - `"states": {"idle": {"frameInterval": 0.1}}` 覆盖核心状态帧速（GIF 拆帧的皮肤通常要 0.1s）；`"rendering": "pixel" | "smooth"` 强制渲染方式，省略 = 放大 ≥2× 才用 nearest-neighbor
+  - `"states": {"idle": {"frameInterval": 0.1}}` 覆盖核心状态帧速（GIF 拆帧的皮肤通常要 0.1s）；`"rendering": "pixel" | "smooth"` 强制渲染方式，省略 = 放大 ≥2× 才用 nearest-neighbor；`"scale": 0.6` 皮肤级窗口大小倍率（与猫咪大小滑条相乘，`CatFrames.skinScale()`，满画布素材一般 0.5~0.7）
   - 「打开皮肤文件夹…」会在 Skins/ 根目录生成 README.txt（`CatFrames.skinsReadme`）说明布局与 skin.json
 - 切换流程 `applySkinChange()`：`CatFrames.clearCache()` → 重载当前状态帧（同 catScaleChanged）→ `resizeCatWindow` 适配新宽高比 → 刷新菜单栏图标/Dock 图标；强提醒放大期间不动窗口
 - **像素风渲染**：`MouseTransparentImageView` 自绘（`wantsUpdateLayer = false`，否则 layer-backed NSImageView 直接把图塞进 layer 忽略插值）：源图像素长边 ×2 ≤ 目标显示像素（即放大 ≥2×）时用 `.none`（nearest-neighbor），否则 `.high`；`pixelArtOverride` 由 skin.json `rendering` 强制；`downsampled()` 只缩不放，小帧原样缓存
