@@ -2,11 +2,76 @@ import Cocoa
 
 struct CatFrames {
 
-    // MARK: - PNG Loading
+    // MARK: - Skins
 
-    private static let spritesDir: String? = {
+    // A "skin" is a folder with the same <state>/[group/]N.png layout as the
+    // built-in Sprites/. The built-in assets are the "default" skin; external
+    // skins live in ~/Library/Application Support/DeskPet/Skins/<name>/ so
+    // third-party artwork never has to enter the repo or the app bundle, and
+    // adding one needs no rebuild.
+    static let defaultSkinName = "default"
+
+    private static let builtinSpritesDir: String? = {
         Bundle.main.resourcePath.map { $0 + "/Sprites" }
     }()
+
+    static var skinsRootDir: String {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
+        return base.appendingPathComponent("DeskPet/Skins").path
+    }
+
+    /// Creates the external skins folder if needed and returns its path.
+    @discardableResult
+    static func ensureSkinsRootDir() -> String {
+        let dir = skinsRootDir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Directory of the skin currently selected in settings. Falls back to the
+    /// built-in skin when the external folder has gone missing.
+    private static var spritesDir: String? {
+        let name = SettingsManager.shared.skinName
+        if name != defaultSkinName {
+            let dir = "\(skinsRootDir)/\(name)"
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue {
+                return dir
+            }
+        }
+        return builtinSpritesDir
+    }
+
+    /// Default skin plus every external folder that has an idle/ folder with
+    /// at least one frame (flat or in an action group).
+    static func listSkins() -> [String] {
+        var skins = [defaultSkinName]
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: skinsRootDir) else { return skins }
+        for name in names.sorted() where !name.hasPrefix(".") && name != defaultSkinName {
+            let idleDir = "\(skinsRootDir)/\(name)/idle"
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: idleDir, isDirectory: &isDir), isDir.boolValue else { continue }
+            if hasFrames(in: idleDir) {
+                skins.append(name)
+            }
+        }
+        return skins
+    }
+
+    // Uncached existence check (listSkins runs on menu open; avoid decoding)
+    private static func hasFrames(in dir: String) -> Bool {
+        let fm = FileManager.default
+        if framePath(in: dir, index: 0) != nil { return true }
+        guard let contents = try? fm.contentsOfDirectory(atPath: dir) else { return false }
+        for name in contents where !name.hasPrefix(".") {
+            if framePath(in: "\(dir)/\(name)", index: 0) != nil { return true }
+        }
+        return false
+    }
+
+    // MARK: - PNG Loading
 
     static func folderName(for state: CatState) -> String {
         switch state {
@@ -29,6 +94,7 @@ struct CatFrames {
     // build anyway), so cache everything — the animation timer calls
     // pngFrames() every tick, and decoding PNGs from disk per frame was
     // burning constant CPU and churning RAM. Main-thread only, no locking.
+    // Keys are absolute directory paths, so switching skins never collides.
     private static var frameCache: [String: [NSImage]?] = [:]
     private static var groupsCache: [String: [String]] = [:]
     private static var pawPrintCache: NSImage??
@@ -41,13 +107,16 @@ struct CatFrames {
         return max(320, 160 * CGFloat(SettingsManager.shared.catScale) * screenScale)
     }
 
-    // Call when catScale changes so frames re-decode at the new target size
+    // Call when catScale or the skin changes so frames re-decode
     static func clearCache() {
         frameCache.removeAll()
         groupsCache.removeAll()
         pawPrintCache = nil
     }
 
+    // Only shrinks: a frame already at or below the target (pixel-art skins
+    // are ~100px) is returned untouched so nearest-neighbor upscaling in the
+    // image view sees the original pixels.
     private static func downsampled(_ img: NSImage, longEdge: CGFloat) -> NSImage {
         let size = img.size
         let maxEdge = max(size.width, size.height)
@@ -71,12 +140,24 @@ struct CatFrames {
         return out
     }
 
+    /// Path of frame `index` in `dir`, accepting `3.png`, `03.png` or `003.png`.
+    private static func framePath(in dir: String, index: Int) -> String? {
+        let fm = FileManager.default
+        for name in ["\(index).png", String(format: "%02d.png", index), String(format: "%03d.png", index)] {
+            let path = "\(dir)/\(name)"
+            if fm.fileExists(atPath: path) { return path }
+        }
+        return nil
+    }
+
+    private static let maxFramesPerFolder = 64
+
     private static func loadFrames(from dir: String) -> [NSImage]? {
         if let cached = frameCache[dir] { return cached }
         let edge = targetLongEdge
         var images: [NSImage] = []
-        for i in 0..<20 {
-            if let img = NSImage(contentsOfFile: "\(dir)/\(i).png") {
+        for i in 0..<maxFramesPerFolder {
+            if let path = framePath(in: dir, index: i), let img = NSImage(contentsOfFile: path) {
                 images.append(downsampled(img, longEdge: edge))
             } else {
                 break
@@ -149,18 +230,26 @@ struct CatFrames {
         return !groups.isEmpty
     }
 
+    // Single-image assets (paw print, icon) are optional per skin and fall
+    // back to the built-in default skin.
+    private static func singleImagePath(_ folder: String) -> String? {
+        if let base = spritesDir, let p = framePath(in: "\(base)/\(folder)", index: 0) { return p }
+        if let base = builtinSpritesDir, let p = framePath(in: "\(base)/\(folder)", index: 0) { return p }
+        return nil
+    }
+
     static func pawPrintImage() -> NSImage? {
         if let cached = pawPrintCache { return cached }
-        guard let base = spritesDir else { return nil }
-        let img = NSImage(contentsOfFile: "\(base)/paw_print/0.png")
+        let img = singleImagePath("paw_print")
+            .flatMap { NSImage(contentsOfFile: $0) }
             .map { downsampled($0, longEdge: 128) }
         pawPrintCache = img
         return img
     }
 
     static func customIcon() -> NSImage? {
-        guard let base = spritesDir else { return nil }
-        return NSImage(contentsOfFile: "\(base)/icon/0.png")
+        guard let path = singleImagePath("icon") else { return nil }
+        return NSImage(contentsOfFile: path)
     }
 
     // MARK: - Unicode Frames

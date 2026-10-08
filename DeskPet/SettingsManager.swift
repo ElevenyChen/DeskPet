@@ -52,6 +52,16 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: "catScale") }
     }
 
+    // Name of the active sprite skin: "default" = built-in Sprites/, anything
+    // else = ~/Library/Application Support/DeskPet/Skins/<name>/
+    var skinName: String {
+        get {
+            let v = defaults.string(forKey: "skinName") ?? ""
+            return v.isEmpty ? "default" : v
+        }
+        set { defaults.set(newValue, forKey: "skinName") }
+    }
+
     var launchAtLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }
         set {

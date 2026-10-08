@@ -90,9 +90,10 @@ Files MUST be named as sequential numbers starting from 0:
     2.png       <- third frame
     ...
 
-- Names must be exactly "0.png", "1.png", etc. No leading zeros (not "01.png").
+- Names are "0.png", "1.png", ... Zero-padded names ("00.png", "01.png",
+  "000.png") are accepted too, as long as the sequence has no gaps.
 - No gaps allowed: if you have 0.png and 2.png but no 1.png, only frame 0 loads.
-- You can have 1 frame (just 0.png) or up to 20 frames per folder/group.
+- You can have 1 frame (just 0.png) or up to 64 frames per folder/group.
 
 
 IMAGE SPECS
@@ -172,6 +173,26 @@ paw_print/      Footprint left behind while walking.
 icon/           Custom app icon (replaces Dock + menu bar icon).
                 Only uses 0.png (single image).
                 Suggested: 512x512 px or larger
+
+
+EXTERNAL SKINS (no rebuild needed)
+----------------------------------
+
+This Sprites/ folder is the built-in "default" skin. You can keep any number
+of alternative skins OUTSIDE the app, each with this exact folder layout:
+
+    ~/Library/Application Support/DeskPet/Skins/<skin name>/
+      idle/            <- required (at least 0.png, or a group subfolder)
+      walk_right/      <- optional, same rules as above
+      ...
+      icon/0.png       <- optional, falls back to the default skin
+      paw_print/0.png  <- optional, falls back to the default skin
+
+Pick a skin from the menu bar: Skin > <name>. "Skin > Open Skins Folder..."
+creates the folder and shows it in Finder. New folders appear the next time
+the submenu opens. Small pixel-art frames (e.g. 100 px) are upscaled with
+nearest-neighbor so they stay crisp. Artwork you are not allowed to
+redistribute belongs here, never inside the app bundle or the repo.
 
 
 QUICK START

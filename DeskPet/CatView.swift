@@ -69,9 +69,49 @@ class MouseTransparentTextField: NSTextField {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
 }
 
+// Draws the image proportionally fitted and centered in bounds. Small
+// (pixel-art) frames are upscaled with nearest-neighbor so pixels stay crisp;
+// frames larger than the backing-pixel target keep smooth interpolation.
+// Custom draw is required: layer-backed NSImageView otherwise sets the image
+// straight onto the layer (updateLayer) and ignores interpolation settings.
 class MouseTransparentImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+    override var wantsUpdateLayer: Bool { false }
+
+    private func pixelLongEdge(of image: NSImage) -> CGFloat {
+        if let rep = image.representations.compactMap({ $0 as? NSBitmapImageRep }).first,
+           rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return CGFloat(max(rep.pixelsWide, rep.pixelsHigh))
+        }
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return CGFloat(max(rep.pixelsWide, rep.pixelsHigh))
+        }
+        return max(image.size.width, image.size.height)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let image = image, image.size.width > 0, image.size.height > 0 else { return }
+        let b = bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let aspect = image.size.width / image.size.height
+        var w = b.width
+        var h = w / aspect
+        if h > b.height {
+            h = b.height
+            w = h * aspect
+        }
+        let dest = NSRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h)
+
+        let backingScale = window?.backingScaleFactor ?? 2
+        let targetPixels = max(w, h) * backingScale
+        let isPixelArt = pixelLongEdge(of: image) < targetPixels
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.imageInterpolation = isPixelArt ? .none : .high
+        image.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+    }
 }
 
 class OverlayWindow: NSWindow {

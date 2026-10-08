@@ -49,6 +49,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hardReminderButtonTitle: String?
     private var pendingOverlayItem: ReminderItem?
     private var pendingOverlayScreen: NSScreen?
+    private weak var skinSubmenu: NSMenu?
     private weak var dutyStatusMenuItem: NSMenuItem?
     private weak var dutyTodayMenuItem: NSMenuItem?
     private var workWindowTimer: Timer?
@@ -301,6 +302,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         sliderView.addSubview(slider)
         sliderItem.view = sliderView
         menu.addItem(sliderItem)
+
+        let skinMenu = NSMenu()
+        skinMenu.delegate = self
+        let skinItem = NSMenuItem(title: en ? "Skin" : "皮肤", action: nil, keyEquivalent: "")
+        skinItem.submenu = skinMenu
+        populateSkinMenu(skinMenu)
+        menu.addItem(skinItem)
+        skinSubmenu = skinMenu
         menu.addItem(.separator())
 
         let langMenu = NSMenu()
@@ -2828,6 +2837,83 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Skins
+
+    private func populateSkinMenu(_ skinMenu: NSMenu) {
+        let en = L == .english
+        skinMenu.removeAllItems()
+        let current = settings.skinName
+        for name in CatFrames.listSkins() {
+            let title = name == CatFrames.defaultSkinName ? (en ? "Default (built-in)" : "默认（内置）") : name
+            let item = NSMenuItem(title: title, action: #selector(selectSkin(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = name
+            item.state = name == current ? .on : .off
+            skinMenu.addItem(item)
+        }
+        skinMenu.addItem(.separator())
+        let openItem = NSMenuItem(title: en ? "Open Skins Folder…" : "打开皮肤文件夹…", action: #selector(openSkinsFolder), keyEquivalent: "")
+        openItem.target = self
+        skinMenu.addItem(openItem)
+    }
+
+    @objc private func selectSkin(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, name != settings.skinName else { return }
+        settings.skinName = name
+        applySkinChange()
+        refreshMenu()
+    }
+
+    @objc private func openSkinsFolder() {
+        let dir = CatFrames.ensureSkinsRootDir()
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
+    }
+
+    // Reload frames for the current state from the newly selected skin, the
+    // same way catScaleChanged re-decodes, and re-run the window layout since
+    // another skin may have a different aspect ratio (or no PNGs at all).
+    private func applySkinChange() {
+        CatFrames.clearCache()
+        currentSpriteGroup = CatFrames.randomGroup(for: catState)
+        frameIndex = 0
+        if let pf = CatFrames.pngFrames(for: catState, group: currentSpriteGroup), !pf.isEmpty {
+            usingPNG = true
+            catTextField.isHidden = true
+            catImageView.isHidden = false
+            catImageView.image = pf[0]
+            // During a hard reminder the window is deliberately enlarged;
+            // leave that frame alone and let dismiss restore it.
+            if originalCatWindowFrame == nil && catState != .dragged {
+                resizeCatWindow(for: pf[0])
+            }
+        } else {
+            usingPNG = false
+            catImageView.image = nil
+            catImageView.isHidden = true
+            catTextField.isHidden = false
+            catTextField.stringValue = CatFrames.frames(for: catState)[0]
+            if originalCatWindowFrame == nil && catState != .dragged {
+                catWindow.setContentSize(defaultCatWindowSize)
+                catWindowSize = defaultCatWindowSize
+                layoutCatContent()
+            }
+        }
+        catImageView.needsDisplay = true
+        refreshAppIcons()
+    }
+
+    private func refreshAppIcons() {
+        if let icon = CatFrames.customIcon() ?? NSImage(named: "AppIcon") {
+            icon.size = NSSize(width: 18, height: 18)
+            statusItem.button?.image = icon
+        }
+        if let customIcon = CatFrames.customIcon() {
+            NSApp.applicationIconImage = customIcon
+        } else {
+            NSApp.applicationIconImage = NSImage(named: "AppIcon")
+        }
+    }
+
     @objc private func setLanguage(_ sender: NSMenuItem) {
         guard let lang = AppLanguage(rawValue: sender.tag) else { return }
         settings.language = lang
@@ -2872,6 +2958,11 @@ extension AppDelegate: AlarmManagerDelegate {
 
 extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        if let skinMenu = skinSubmenu, menu === skinMenu {
+            // External skins can be dropped in while the app runs — rescan
+            populateSkinMenu(skinMenu)
+            return
+        }
         dutyStatusMenuItem?.title = dutyStatusLine()
         dutyTodayMenuItem?.title = todayWorkLine()
         updateFocusMenuBar()

@@ -29,7 +29,7 @@ DeskPet/
 ├── Info.plist
 ├── DeskPet.entitlements
 ├── Assets.xcassets/        # AppIcon（像素猫图标，全套 10 尺寸）
-└── Sprites/                # 自定义 PNG 帧（按文件夹分状态，支持动作组）
+└── Sprites/                # 内置「default」皮肤：PNG 帧（按文件夹分状态，支持动作组）
     ├── icon/               # App 图标（同步到 Assets.xcassets）
     ├── idle/               # 待机（支持动作组子文件夹，如 blink/, tail/）
     ├── lying_down/         # 趴下 + 睡觉共用（sleeping 复用此文件夹，代码叠加 zzZ）
@@ -43,6 +43,12 @@ DeskPet/
     ├── belly_up/           # 翻肚皮
     ├── grooming/           # 舔毛（舔爪子、舔毛）
     └── paw_print/          # 爪印
+
+~/Library/Application Support/DeskPet/Skins/<name>/   # 外部皮肤（不入仓库，无需重新编译）
+    ├── idle/               # 必需：至少一个 idle 帧，否则皮肤菜单不列出
+    ├── walk_right/ ...     # 其余文件夹同 Sprites/ 布局，可省略（缺的状态回退 Unicode 猫 / 不触发）
+    ├── icon/0.png          # 可选，缺则用 default 的
+    └── paw_print/0.png     # 可选，缺则用 default 的
 ```
 
 ## 当前功能
@@ -134,6 +140,7 @@ DeskPet/
 - 提醒列表（开关/编辑/添加/删除），显示每项间隔
 - 闹钟列表（开关/编辑/添加/删除），显示时间和强度
 - **猫咪大小滑条**（0.5x ~ 3.0x）
+- **皮肤子菜单**（内置 default + `~/Library/Application Support/DeskPet/Skins/` 下的外部皮肤，「打开皮肤文件夹…」）
 - 始终置顶开关（控制猫窗口是否浮动在所有窗口之上，默认开启）
 - 猫叫声音开关
 - 开机自启动开关（SMAppService）
@@ -142,11 +149,21 @@ DeskPet/
 - 测试软提醒/强提醒
 - 所有菜单和对话框支持中英双语
 
+### 皮肤系统（Skin）
+- `CatFrames.spritesDir` 不再固定：由 `SettingsManager.shared.skinName` 决定（默认 `"default"` = Bundle 内 `Sprites/`，其他名字 = `~/Library/Application Support/DeskPet/Skins/<name>/`）；外部文件夹丢失时自动回退内置
+- 外部皮肤与 `Sprites/` 布局完全相同：`<state>/[group/]N.png`，帧名接受 `0.png`、`00.png`、`000.png`，每个文件夹最多 64 帧
+- `CatFrames.listSkins()` = default + 所有含 `idle/` 帧的外部文件夹；`ensureSkinsRootDir()` 建目录
+- 每皮肤 `icon/0.png`、`paw_print/0.png` 可选，缺则回退 default 皮肤
+- 菜单「皮肤 / Skin」子菜单：列出皮肤 + 勾选当前 + 「打开皮肤文件夹…」（创建并在 Finder 中显示）；子菜单每次打开时重新扫描文件夹，放入新皮肤无需重启
+- 切换流程 `applySkinChange()`：`CatFrames.clearCache()` → 重载当前状态帧（同 catScaleChanged）→ `resizeCatWindow` 适配新宽高比 → 刷新菜单栏图标/Dock 图标；强提醒放大期间不动窗口
+- **像素风渲染**：`MouseTransparentImageView` 自绘（`wantsUpdateLayer = false`，否则 layer-backed NSImageView 直接把图塞进 layer 忽略插值）：源图像素长边 < 目标显示像素时用 `.none`（nearest-neighbor）放大，否则 `.high`；`downsampled()` 只缩不放，小帧原样缓存
+- 第三方角色素材（非开源授权）只放外部皮肤文件夹，**永远不要提交进仓库**；外部皮肤改动不需要 rebuild，内置 `Sprites/` 改动仍需 clean build
+
 ### 自定义素材
-- 放 PNG 到 `Sprites/` 对应文件夹，命名 `0.png, 1.png, 2.png...`，app 自动切换为图片动画
+- 放 PNG 到 `Sprites/` 对应文件夹（或外部皮肤文件夹），命名 `0.png, 1.png, 2.png...`（也接受 `00.png` 零填充），app 自动切换为图片动画
 - `Sprites/icon/0.png` 替换图标，需用 sips 生成全套尺寸到 Assets.xcassets
 - **动作组**：在状态文件夹内创建子文件夹，每个子文件夹为一个动作组。切换状态时随机选择一个动作组播放。兼容旧的扁平布局
-- **注意**：添加新素材后必须 clean build（Cmd+Shift+K），增量 build 不会同步新资源文件
+- **注意**：内置 `Sprites/` 添加新素材后必须 clean build（Cmd+Shift+K），增量 build 不会同步新资源文件；外部皮肤文件夹不需要 rebuild
 
 ## 关键实现细节
 
