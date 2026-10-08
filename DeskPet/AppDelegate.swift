@@ -104,7 +104,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         startBehaviorLoop()
         customSounds = CatFrames.loadCustomSounds()
-        if let customIcon = CatFrames.customIcon() {
+        if let customIcon = CatFrames.builtinIcon() {
             NSApp.applicationIconImage = customIcon
         }
     }
@@ -1163,7 +1163,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func animateScaleUp(screen: NSScreen, item: ReminderItem) {
-        let targetScale: CGFloat = 3.0
+        let targetScale: CGFloat = CatFrames.reminderScale()
         let steps = 8
         let originalFrame = catWindow.frame
         var step = 0
@@ -2907,15 +2907,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         refreshAppIcons()
     }
 
+    // Only the menu bar icon follows the skin; the Dock icon stays the app's own
     private func refreshAppIcons() {
         if let icon = CatFrames.customIcon() ?? NSImage(named: "AppIcon") {
             icon.size = NSSize(width: 18, height: 18)
             statusItem.button?.image = icon
-        }
-        if let customIcon = CatFrames.customIcon() {
-            NSApp.applicationIconImage = customIcon
-        } else {
-            NSApp.applicationIconImage = NSImage(named: "AppIcon")
         }
     }
 

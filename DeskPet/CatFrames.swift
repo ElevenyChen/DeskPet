@@ -53,7 +53,7 @@ struct CatFrames {
           reminder/            reminder / alert pose
           dragged/             picked up by the mouse
           attacking/           claw swipe after many clicks (falls back to "!")
-          icon/0.png           optional, menu bar + Dock icon
+          icon/0.png           optional, menu bar icon (Dock icon stays default)
           paw_print/0.png      optional, footprint while walking
           <anything else>/     EXTRA ACTIONS - played at random while idle
 
@@ -79,7 +79,8 @@ struct CatFrames {
           },
           "states": { "idle": { "frameInterval": 0.1 } },   // per-core-state frame speed
           "rendering": "smooth",                             // or "pixel"; omit = automatic
-          "scale": 0.6                                       // window size multiplier
+          "scale": 0.6,                                      // window size multiplier
+          "reminderScale": 2                                 // strong-reminder zoom (default 3)
         }
 
     - Core states: idle, lying_down, walk_left, walk_right, reminder, dragged, attacking.
@@ -97,6 +98,9 @@ struct CatFrames {
     - scale: multiplies the cat window size for this skin (0.2 - 3). Frames that
       fill their canvas edge to edge look big next to the built-in cat; 0.5-0.7
       usually matches.
+    - reminderScale: how much the cat grows during a strong reminder (1 - 5,
+      default 3). Edge-to-edge frames usually want 2.
+    - icon/0.png is used for the menu bar icon only; the Dock icon stays the app's own.
     """
 
     /// Directory of the skin currently selected in settings. Falls back to the
@@ -192,6 +196,8 @@ struct CatFrames {
         // Multiplies the cat window size for this skin (0.2 ... 3); frames
         // that fill their canvas edge-to-edge usually want < 1
         var scale: Double?
+        // How much the window grows for a strong reminder (default 3)
+        var reminderScale: Double?
     }
 
     static let coreFolderNames: Set<String> = [
@@ -265,6 +271,12 @@ struct CatFrames {
     static func skinScale() -> CGFloat {
         guard let base = spritesDir, let v = manifest(for: base).scale, v > 0 else { return 1 }
         return CGFloat(min(3, max(0.2, v)))
+    }
+
+    /// Strong-reminder enlargement factor (skin.json "reminderScale"), default 3.
+    static func reminderScale() -> CGFloat {
+        guard let base = spritesDir, let v = manifest(for: base).reminderScale, v > 0 else { return 3 }
+        return CGFloat(min(5, max(1, v)))
     }
 
     /// true = force nearest-neighbor, false = force smooth, nil = automatic.
@@ -467,8 +479,15 @@ struct CatFrames {
         return img
     }
 
+    /// Menu bar icon: the active skin's icon/0.png, else the built-in one.
     static func customIcon() -> NSImage? {
         guard let path = singleImagePath("icon") else { return nil }
+        return NSImage(contentsOfFile: path)
+    }
+
+    /// Built-in Sprites/icon/0.png regardless of skin (used for the Dock icon).
+    static func builtinIcon() -> NSImage? {
+        guard let base = builtinSpritesDir, let path = framePath(in: "\(base)/icon", index: 0) else { return nil }
         return NSImage(contentsOfFile: path)
     }
 
