@@ -98,6 +98,49 @@ class DutyManager {
         periods = list
     }
 
+    // MARK: - Backfill (补打卡)
+
+    // Forgot to clock in: pull the open period's start back to `t` and credit
+    // the missed span as one work segment; if off duty, clock in back-dated
+    // (the stretch then counts from `t`).
+    func backfillClockIn(at t: Date) {
+        if let open = openPeriod {
+            guard t < open.onDuty else { return }
+            let missedEnd = open.onDuty
+            var list = periods
+            if let idx = list.firstIndex(where: { $0.id == open.id }) {
+                list[idx].onDuty = t
+                periods = list
+            }
+            settings.appendWorkSegment(WorkSegment(id: UUID(), start: t, end: missedEnd, kind: .mixed, note: "补打卡"))
+        } else {
+            clockIn(at: t)
+        }
+    }
+
+    // Forgot to clock out: move the day's last recorded clock-out back to `t`
+    // and trim work segments that spill past it.
+    func amendLastClockOut(to t: Date) {
+        let day = DutyManager.workdayKey(for: t)
+        var list = periods
+        guard let idx = list.indices.reversed().first(where: {
+            list[$0].offDuty != nil && DutyManager.workdayKey(for: list[$0].onDuty) == day
+        }) else { return }
+        list[idx].offDuty = max(t, list[idx].onDuty)
+        list[idx].offDutyInferred = false
+        periods = list
+        var segs = settings.workSegments
+        segs.removeAll { DutyManager.workdayKey(for: $0.start) == day && $0.start >= t }
+        var changed = false
+        for i in segs.indices where DutyManager.workdayKey(for: segs[i].start) == day && segs[i].end > t {
+            segs[i].end = t
+            changed = true
+        }
+        if changed || segs.count != settings.workSegments.count {
+            settings.workSegments = segs
+        }
+    }
+
     // MARK: - Breaks (休息/私人时间, inside the duty envelope)
 
     var breaks: [BreakPeriod] {

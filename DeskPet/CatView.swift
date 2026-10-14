@@ -23,10 +23,9 @@ class DraggableCatView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Focus cards and soft bubbles aren't must-act reminders — the cat stays draggable
-        if appDelegate?.isReminding == true
-            && appDelegate?.isFocusOverlay != true
-            && appDelegate?.isSoftReminderActive != true { return }
+        // Focus cards aren't must-act reminders — the cat stays draggable.
+        // (Soft bubbles never set isReminding, so they don't lock the cat.)
+        if appDelegate?.isReminding == true && appDelegate?.isFocusOverlay != true { return }
         if appDelegate?.isAttacking == true { return }
         isDragging = true
         dragConfirmed = false
@@ -128,4 +127,16 @@ class OverlayWindow: NSWindow {
             super.keyDown(with: event)
         }
     }
+}
+
+// Soft reminder bubble: borderless, floats above the cat, and must be able to
+// take the OK click without the app being active
+class SoftBubbleWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// Button that reacts to the very first click on an inactive window
+class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

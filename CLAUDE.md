@@ -88,14 +88,14 @@ DeskPet/
 - 可添加/编辑/删除/开关任意提醒（文本和间隔均可自定义）
 - 提醒强度由「当前模式」全局控制：
   - **正常模式** → 强提醒：窗口放大 + 遮罩 + 必须操作
-  - **安静模式** → 软提醒：猫头上方气泡窗口，8秒后消失
+  - **安静模式** → 软提醒：猫头上方气泡 + OK 按钮，点掉才消失（不会自动消失）；多条软提醒往上叠成一栈（旧的贴近猫、新的在上，上方放不下就往猫下方叠），同一提醒重复触发合并显示「×N」而不是再加一条；软气泡不设 isReminding，猫照常活动、可拖拽，气泡跟着猫走，也不阻塞其他提醒；强提醒期间整栈暂时隐藏，结束后恢复；按钮文字默认「OK」，Deep Focus 到点那条传「收到！/Nice!」
   - **超级免打扰** → 不提醒，猫一直睡觉
 
 ### 工作状态系统（state-first，2026-08 重构）
 - **打卡上班 → 自动计时**，不再需要开计时器证明"在工作"；Clock in / Break / Clock out 三状态
 - 活跃工作段（WorkSegment）自动累计：上班或从休息回来 → stretch 开始；休息/下班 → stretch 结束并落一段记录
 - **分类后置**：切休息、下班、Deep Focus 结束时都弹「这段主要在干什么」选择框（默认选中 Mixed，回车即确认；Deep Focus 结束后自动开新段继续计）；粗分类 WorkKind：🌀混合/统筹（默认）/ 📚研究写作 / 📮行政 / 🧑‍🏫教学 / 📦其他 / ❓待定
-- **Deep Focus 降级为可选工具**（openDeepFocus）：只选时长（25/40/50/90/不限/自定义）+ 备注，不选类别；开始 = 软气泡+猫叫（永远轻），到点 = 跟随全局模式提醒；HUD 显示 🎯 剩余/已用时间；软气泡期间猫可拖拽（isSoftReminderActive 放行鼠标），只有普通强提醒锁定拖拽
+- **Deep Focus 降级为可选工具**（openDeepFocus）：只选时长（25/40/50/90/不限/自定义）+ 备注，不选类别；开始 = 软 toast（无按钮，8s 自动消失）+猫叫（永远轻），到点 = 跟随全局模式提醒；HUD 显示 🎯 剩余/已用时间；软气泡/toast 不设 isReminding 所以猫可拖拽，只有普通强提醒锁定拖拽
 - **上班轻快**（猫叫一声即开始）、**final 下班**：猫叫 + 猫睡觉 + 自动弹出工作统计窗口（今日页）作为收工仪式，不走动画（动画曾导致 isReminding 卡死、拦截所有 idle 弹窗）
 - 所有对话框走 runAlertFront（NSApp.activate + window.level = .floating）保证置顶置前——菜单栏 app 直接 runModal 会沉底
 - **Idle 检测**（CGEventSource.secondsSinceLastEventType 多事件类型取 min，无需权限，30s 轮询）：
@@ -178,7 +178,7 @@ DeskPet/
 
 ### 窗口架构
 - **猫窗口** (CatWindow)：动态大小，根据 sprite 比例 + catScale 滑条自适应
-- **气泡窗口** (bubbleWindow)：软提醒时独立悬浮在猫窗口正上方，ignoresMouseEvents
+- **气泡栈** (softBubbles: [SoftBubble])：每条软提醒一个 SoftBubbleWindow（canBecomeKey，FirstMouseButton 让 OK 一击即中）作为猫窗口的 child window，`layoutSoftBubbles()` 在猫移动/缩放时重排；无按钮的 toast 走 `showSoftToast`，ignoresMouseEvents；`setSoftStackHidden` 在强提醒期间摘下/装回
 - **遮罩窗口** (OverlayWindow)：强提醒时全屏半透明遮罩 + 白底卡片在猫下方
 - 三个窗口完全分离，互不干扰
 

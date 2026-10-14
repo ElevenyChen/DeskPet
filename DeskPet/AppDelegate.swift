@@ -6,7 +6,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var catTextField: NSTextField!
     private var catImageView: MouseTransparentImageView!
     private var usingPNG = false
-    private var bubbleWindow: NSWindow?
     private let reminderManager = ReminderManager.shared
     private let alarmManager = AlarmManager.shared
     private let settings = SettingsManager.shared
@@ -44,7 +43,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var focusStatusTimer: Timer?
     private var hardReminderShowsSnooze = true
     var isFocusOverlay = false
-    var isSoftReminderActive = false
     private var idleCheckTimer: Timer?
     private var idleCandidateStart: Date?
     private var idleLongPromptShown = false
@@ -73,11 +71,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // (walking, wiggle, rush, drag, reminder scale-up)
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: catWindow, queue: .main) { [weak self] _ in
             self?.repositionFocusHUD()
-            self?.repositionSoftBubble()
+            self?.layoutSoftBubbles()
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: catWindow, queue: .main) { [weak self] _ in
             self?.repositionFocusHUD()
-            self?.repositionSoftBubble()
+            self?.layoutSoftBubbles()
         }
         reminderManager.delegate = self
         reminderManager.start()
@@ -193,6 +191,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             clockInItem.target = self
             menu.addItem(clockInItem)
         }
+        let backfillItem = NSMenuItem(title: en ? "✍️ Backfill Punch..." : "✍️ 补打卡...", action: #selector(backfillPunchDialog), keyEquivalent: "")
+        backfillItem.target = self
+        menu.addItem(backfillItem)
         let statsItem = NSMenuItem(title: en ? "Work Stats..." : "工作统计...", action: #selector(openWorkStats), keyEquivalent: "")
         statsItem.target = self
         menu.addItem(statsItem)
@@ -361,9 +362,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupCatWindow() {
         guard let screen = NSScreen.main else { return }
+        // Start inside the same roaming margins the walk targets use, so the
+        // cat never boots up parked in a corner or at a screen seam
+        let vis = screen.visibleFrame
+        let marginX = max(60, vis.width * 0.1)
+        let marginY = max(40, vis.height * 0.1)
         let origin = NSPoint(
-            x: screen.visibleFrame.maxX - catWindowSize.width - 40,
-            y: screen.visibleFrame.minY + 20
+            x: vis.maxX - marginX - catWindowSize.width,
+            y: vis.minY + marginY
         )
 
         catWindow = CatWindow(
@@ -674,6 +680,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.settings.walkingEnabled {
                     actions.append((6, { self.walkToRandomSpot() }))
                     actions.append((2, { self.suddenRush() }))
+                    if NSScreen.screens.count > 1 {
+                        // rare: wander over to another display
+                        actions.append((1, { self.visitAnotherScreen() }))
+                    }
                 }
                 // Skin-defined extras (built-in skin: playing / chasing_tail /
                 // belly_up / grooming via Sprites/skin.json)
@@ -682,7 +692,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if !actions.isEmpty {
                     let totalWeight = actions.reduce(0) { $0 + $1.weight }
-                    let roll = Int.random(in: 0..<totalWeight * 3)
+                    // 1-in-8 per tick: calm cat, mostly resting between activities
+                    let roll = Int.random(in: 0..<totalWeight * 8)
                     var cumulative = 0
                     for (weight, action) in actions {
                         cumulative += weight
@@ -695,20 +706,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            // After ~30-50s idle → lie down
+            // After ~30-50s idle → lie down (light sleep, no zzZ)
             if self.catState == .idle && self.idleCounter >= Int.random(in: 6...10) {
+                self.idleCounter = 0
                 self.setCatState(.lyingDown)
                 return
             }
 
-            // After ~40-80s lying → fall asleep
-            if self.catState == .lyingDown && self.idleCounter >= Int.random(in: 14...26) {
+            // After ~2-4 min lying → fall into deep sleep
+            if self.catState == .lyingDown && self.idleCounter >= Int.random(in: 24...48) {
+                self.idleCounter = 0
                 self.setCatState(.sleeping)
                 return
             }
 
-            // After ~3-5 min sleeping → wake up
-            if self.catState == .sleeping && self.idleCounter >= Int.random(in: 36...60) {
+            // After ~10-20 min deep sleep → wake up
+            if self.catState == .sleeping && self.idleCounter >= Int.random(in: 120...240) {
                 self.idleCounter = 0
                 self.setCatState(.idle)
                 return
@@ -726,13 +739,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Walking
 
-    private func walkToRandomSpot() {
-        guard let screen = NSScreen.main else { return }
-        let vis = screen.visibleFrame
-        let catSize = catWindow.frame.size
+    // The screen the cat is currently on (it may have been dragged off main)
+    private var catScreen: NSScreen? {
+        let center = NSPoint(x: catWindow.frame.midX, y: catWindow.frame.midY)
+        return NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
+    }
 
-        let targetX = CGFloat.random(in: vis.minX...(vis.maxX - catSize.width))
-        let targetY = CGFloat.random(in: vis.minY...(vis.maxY - catSize.height))
+    // Where the cat may wander: its current screen inset by ~10% per side, so
+    // it never parks at screen edges or the seam between displays where it's
+    // easy to lose. Returns the range of valid window origins.
+    private func roamingRect(for catSize: CGSize) -> NSRect? {
+        guard let screen = catScreen else { return nil }
+        return roamingRect(on: screen, for: catSize)
+    }
+
+    private func roamingRect(on screen: NSScreen, for catSize: CGSize) -> NSRect {
+        let vis = screen.visibleFrame
+        let marginX = max(60, vis.width * 0.1)
+        let marginY = max(40, vis.height * 0.1)
+        var rect = vis.insetBy(dx: marginX, dy: marginY)
+        if rect.width <= catSize.width || rect.height <= catSize.height {
+            rect = vis
+        }
+        return NSRect(x: rect.minX, y: rect.minY,
+                      width: max(1, rect.width - catSize.width),
+                      height: max(1, rect.height - catSize.height))
+    }
+
+    private func walkToRandomSpot() {
+        let catSize = catWindow.frame.size
+        guard let roam = roamingRect(for: catSize) else { return }
+        walkTo(randomPointIn: roam)
+    }
+
+    // Occasional visit to another display: one continuous walk straight
+    // through the seam into the other screen's roaming area, never stopping
+    // on the boundary.
+    private func visitAnotherScreen() {
+        let catSize = catWindow.frame.size
+        guard NSScreen.screens.count > 1, let current = catScreen,
+              let dest = NSScreen.screens.filter({ $0 !== current }).randomElement() else {
+            idleCounter = 0
+            setCatState(.idle)
+            return
+        }
+        walkTo(randomPointIn: roamingRect(on: dest, for: catSize))
+    }
+
+    private func walkTo(randomPointIn roam: NSRect) {
+        let targetX = CGFloat.random(in: roam.minX...roam.maxX)
+        let targetY = CGFloat.random(in: roam.minY...roam.maxY)
         let target = NSPoint(x: targetX, y: targetY)
 
         let goingRight = target.x > catWindow.frame.origin.x
@@ -757,19 +813,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performRushSegment(remaining: Int) {
-        guard remaining > 0, let screen = NSScreen.main else {
+        let catSize = catWindow.frame.size
+        guard remaining > 0, let roam = roamingRect(for: catSize) else {
             isRushing = false
             idleCounter = 0
             setCatState(.idle)
             return
         }
-        let vis = screen.visibleFrame
-        let catSize = catWindow.frame.size
         let current = catWindow.frame.origin
 
         let dashDist = CGFloat.random(in: 200...440)
-        let roomRight = (vis.maxX - catSize.width) - current.x
-        let roomLeft = current.x - vis.minX
+        let roomRight = roam.maxX - current.x
+        let roomLeft = current.x - roam.minX
         let goRight: Bool
         if roomRight < dashDist * 0.4 {
             goRight = false
@@ -779,9 +834,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             goRight = Bool.random()
         }
         var targetX = goRight ? current.x + dashDist : current.x - dashDist
-        targetX = min(max(targetX, vis.minX), vis.maxX - catSize.width)
+        targetX = min(max(targetX, roam.minX), roam.maxX)
         var targetY = current.y + CGFloat.random(in: -30...30)
-        targetY = min(max(targetY, vis.minY), vis.maxY - catSize.height)
+        targetY = min(max(targetY, roam.minY), roam.maxY)
         let target = NSPoint(x: targetX, y: targetY)
 
         setCatState(goRight ? .walkingRight : .walkingLeft)
@@ -1034,15 +1089,68 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Soft Reminder
+    // MARK: - Soft Reminder (stacked bubbles above the cat)
 
-    private func showSoftReminder(_ item: ReminderItem) {
-        guard !isReminding else { return }
-        isReminding = true
-        isSoftReminderActive = true
-        dismissBubble()
+    // One pending soft bubble. Persistent bubbles stay until their button is
+    // clicked; transient toasts (Deep Focus start) fade out on their own.
+    private final class SoftBubble {
+        let key: String
+        var text: String
+        let buttonTitle: String?
+        var count = 1
+        var window: NSWindow?
+        init(key: String, text: String, buttonTitle: String?) {
+            self.key = key
+            self.text = text
+            self.buttonTitle = buttonTitle
+        }
+        var displayText: String { count > 1 ? "\(text) ×\(count)" : text }
+    }
+    private var softBubbles: [SoftBubble] = []       // oldest first = closest to the cat
+    private var softStackHidden = false              // while a hard reminder owns the screen
+    private let maxSoftBubbles = 6
 
-        let label = NSTextField(labelWithString: item.shortMessage)
+    // Soft reminders never freeze the cat or block other reminders: they queue
+    // up as a stack of bubbles and each one waits for its own OK.
+    private func showSoftReminder(_ item: ReminderItem, buttonTitle: String? = nil) {
+        pushSoftBubble(key: item.id.uuidString, text: item.shortMessage,
+                       buttonTitle: buttonTitle ?? "OK", autoDismissAfter: nil)
+    }
+
+    // Informational toast: no button, gone after `seconds`
+    private func showSoftToast(_ text: String, seconds: TimeInterval = 8) {
+        pushSoftBubble(key: UUID().uuidString, text: text, buttonTitle: nil, autoDismissAfter: seconds)
+    }
+
+    private func pushSoftBubble(key: String, text: String, buttonTitle: String?, autoDismissAfter: TimeInterval?) {
+        if let existing = softBubbles.first(where: { $0.key == key }) {
+            // Same reminder fired again while still pending → merge as ×N
+            existing.count += 1
+            existing.text = text
+            detachBubbleWindow(existing.window)
+            existing.window = makeBubbleWindow(for: existing)
+            attachBubbleWindow(existing.window)
+            layoutSoftBubbles()
+            return
+        }
+        while softBubbles.count >= maxSoftBubbles {
+            removeSoftBubble(softBubbles[0])
+        }
+        let bubble = SoftBubble(key: key, text: text, buttonTitle: buttonTitle)
+        bubble.window = makeBubbleWindow(for: bubble)
+        softBubbles.append(bubble)
+        attachBubbleWindow(bubble.window)
+        layoutSoftBubbles()
+        if let secs = autoDismissAfter {
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs) { [weak self, weak bubble] in
+                guard let self = self, let bubble = bubble else { return }
+                self.removeSoftBubble(bubble)
+            }
+        }
+    }
+
+    private func makeBubbleWindow(for bubble: SoftBubble) -> NSWindow {
+        let label = MouseTransparentTextField(labelWithString: bubble.displayText)
         label.font = .systemFont(ofSize: 13, weight: .medium)
         label.textColor = .black
         label.backgroundColor = .clear
@@ -1051,28 +1159,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         label.alignment = .center
         label.sizeToFit()
 
-        let padding: CGFloat = 24
-        let bubbleW = label.frame.width + padding
         let bubbleH: CGFloat = 32
-
-        let catFrame = catWindow.frame
-        let bx = catFrame.midX - bubbleW / 2
-        var by = catFrame.maxY + 6
-        if let hud = focusHUDWindow, focusManager.currentSession != nil {
-            by = hud.frame.maxY + 6
+        let sidePad: CGFloat = 12
+        var bubbleW = label.frame.width + sidePad * 2
+        var button: NSButton?
+        if let title = bubble.buttonTitle {
+            let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let titleW = (title as NSString).size(withAttributes: [.font: font]).width
+            let btn = FirstMouseButton(title: title, target: self, action: #selector(softBubbleOK(_:)))
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            btn.layer?.cornerRadius = 10
+            btn.attributedTitle = NSAttributedString(string: title, attributes: [
+                .foregroundColor: NSColor.white, .font: font
+            ])
+            btn.frame = NSRect(x: 0, y: 6, width: ceil(titleW) + 18, height: 20)
+            button = btn
+            bubbleW = sidePad + label.frame.width + 8 + btn.frame.width + 6
         }
 
-        let bw = NSWindow(
-            contentRect: NSRect(x: bx, y: by, width: bubbleW, height: bubbleH),
+        let bw = SoftBubbleWindow(
+            contentRect: NSRect(x: 0, y: 0, width: bubbleW, height: bubbleH),
             styleMask: .borderless,
             backing: .buffered,
             defer: false
         )
         bw.isOpaque = false
-        bw.backgroundColor = .clear
+        // Not fully clear: a clear window is invisible to macOS hit-testing (see
+        // the cat window), and the bubble has to take clicks for its button
+        bw.backgroundColor = NSColor.white.withAlphaComponent(0.005)
         bw.level = .floating
         bw.hasShadow = false
-        bw.ignoresMouseEvents = true
+        bw.ignoresMouseEvents = bubble.buttonTitle == nil
         bw.collectionBehavior = [.canJoinAllSpaces, .stationary]
 
         let bgView = NSView(frame: NSRect(x: 0, y: 0, width: bubbleW, height: bubbleH))
@@ -1080,49 +1199,99 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         bgView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
         bgView.layer?.cornerRadius = 10
 
-        label.frame = NSRect(x: padding / 2, y: 4, width: label.frame.width, height: 22)
+        label.frame = NSRect(x: sidePad, y: 5, width: label.frame.width, height: 22)
         bgView.addSubview(label)
+        if let btn = button {
+            btn.frame.origin.x = bubbleW - 6 - btn.frame.width
+            bgView.addSubview(btn)
+        }
         bw.contentView = bgView
-        bw.orderFrontRegardless()
-        catWindow.addChildWindow(bw, ordered: .above)
-        bubbleWindow = bw
+        return bw
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-            self?.dismissSoftReminder()
+    private func attachBubbleWindow(_ win: NSWindow?) {
+        guard let win = win, !softStackHidden else { return }
+        win.orderFrontRegardless()
+        catWindow.addChildWindow(win, ordered: .above)
+    }
+
+    private func detachBubbleWindow(_ win: NSWindow?) {
+        guard let win = win else { return }
+        catWindow?.removeChildWindow(win)
+        win.orderOut(nil)
+    }
+
+    @objc private func softBubbleOK(_ sender: NSButton) {
+        guard let win = sender.window,
+              let bubble = softBubbles.first(where: { $0.window === win }) else { return }
+        removeSoftBubble(bubble)
+    }
+
+    private func removeSoftBubble(_ bubble: SoftBubble) {
+        guard let idx = softBubbles.firstIndex(where: { $0 === bubble }) else { return }
+        softBubbles.remove(at: idx)
+        detachBubbleWindow(bubble.window)
+        bubble.window = nil
+        layoutSoftBubbles()
+    }
+
+    // Hard reminders take the whole screen; park the stack meanwhile and bring
+    // it back (re-laid out) once the overlay is gone
+    private func setSoftStackHidden(_ hidden: Bool) {
+        guard hidden != softStackHidden else { return }
+        softStackHidden = hidden
+        if hidden {
+            softBubbles.forEach { detachBubbleWindow($0.window) }
+        } else {
+            layoutSoftBubbles()
+            softBubbles.forEach { attachBubbleWindow($0.window) }
         }
     }
 
-    private func dismissBubble() {
-        if let bw = bubbleWindow {
-            catWindow?.removeChildWindow(bw)
-            bw.orderOut(nil)
-        }
-        bubbleWindow = nil
-    }
-
-    // Keep the bubble glued above the cat (stacked above the HUD when both show)
-    private func repositionSoftBubble() {
-        guard let bw = bubbleWindow else { return }
+    // Stack the bubbles above the cat (above the Deep Focus HUD when it shows),
+    // oldest nearest the cat, newest on top. Falls back to stacking below the
+    // cat when there is no room above, and keeps every bubble on screen
+    // horizontally.
+    private func layoutSoftBubbles() {
+        guard !softBubbles.isEmpty, let catWindow = catWindow else { return }
         let catFrame = catWindow.frame
-        var by = catFrame.maxY + 6
+        let gap: CGFloat = 6
+        var baseY = catFrame.maxY + gap
         if let hud = focusHUDWindow, focusManager.currentSession != nil {
-            by = hud.frame.maxY + 6
+            baseY = hud.frame.maxY + gap
         }
-        let size = bw.frame.size
-        bw.setFrame(NSRect(x: catFrame.midX - size.width / 2, y: by, width: size.width, height: size.height), display: false)
-    }
-
-    private func dismissSoftReminder() {
-        dismissBubble()
-        isReminding = false
-        isSoftReminderActive = false
+        let windows = softBubbles.compactMap { $0.window }
+        let total = windows.reduce(CGFloat(0)) { $0 + $1.frame.height } + gap * CGFloat(max(0, windows.count - 1))
+        let vis = (catScreen ?? NSScreen.main)?.visibleFrame
+        var upward = true
+        var y = baseY
+        if let vis = vis, baseY + total > vis.maxY, catFrame.minY - gap - total >= vis.minY {
+            upward = false
+            y = catFrame.minY - gap
+        }
+        for win in windows {
+            let size = win.frame.size
+            var x = catFrame.midX - size.width / 2
+            if let vis = vis {
+                x = min(max(x, vis.minX + 4), max(vis.minX + 4, vis.maxX - size.width - 4))
+            }
+            let frame: NSRect
+            if upward {
+                frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+                y += size.height + gap
+            } else {
+                frame = NSRect(x: x, y: y - size.height, width: size.width, height: size.height)
+                y -= size.height + gap
+            }
+            win.setFrame(frame, display: false)
+        }
     }
 
     // MARK: - Hard Reminder
 
     private func showHardReminder(_ item: ReminderItem) {
         guard !isReminding else { return }
-        dismissBubble()
+        setSoftStackHidden(true)
         isReminding = true
         activeHardReminderItem = item
 
@@ -1345,6 +1514,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         isReminding = false
         idleCounter = 0
         restoreCatWindowSize()
+        setSoftStackHidden(false)
     }
 
     @objc private func snoozeReminder() {
@@ -1366,10 +1536,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Reminder Entry
 
     func showReminder(_ item: ReminderItem, strength: ReminderStrength) {
-        guard !isReminding else { return }
         if strength == .soft {
-            showSoftReminder(item)
+            showSoftReminder(item)   // queues as a bubble, never dropped
         } else {
+            guard !isReminding else { return }
             showHardReminder(item)
         }
     }
@@ -1864,8 +2034,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             text = en ? "🎯 Deep Focus started" : "🎯 Deep Focus 开始！"
         }
         playRandomSound()
-        let pseudo = ReminderItem(id: UUID(), name: "focus", shortMessage: text, urgentMessage: text, intervalMinutes: 0, enabled: true)
-        showSoftReminder(pseudo)
+        showSoftToast(text)
     }
 
     // Time-up must be noticeable → follows the global mode (strong in normal)
@@ -1890,7 +2059,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .quiet:
             playRandomSound()
             let pseudo = ReminderItem(id: UUID(), name: "focus", shortMessage: text, urgentMessage: text, intervalMinutes: 0, enabled: true)
-            showSoftReminder(pseudo)
+            showSoftReminder(pseudo, buttonTitle: buttonTitle)
         case .superDND:
             break
         }
@@ -2462,6 +2631,164 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateFocusMenuBar()
     }
 
+    // MARK: - Backfill punch (补打卡)
+
+    // HH:mm (minutes since midnight) → Date in the current workday;
+    // times before the 5am cutoff belong to the small hours after midnight
+    private func dateInCurrentWorkday(minutes: Int) -> Date {
+        let window = DutyManager.workdayInterval(containing: Date())
+        let midnight = Calendar.current.startOfDay(for: window.start)
+        var date = midnight.addingTimeInterval(TimeInterval(minutes * 60))
+        if minutes < DutyManager.dayCutoffHour * 60 { date = date.addingTimeInterval(86400) }
+        return date
+    }
+
+    private func backfillTimeError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = L == .english ? "Can't use that time" : "这个时间不行"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        runAlertFront(alert)
+    }
+
+    @objc private func backfillPunchDialog() {
+        let en = L == .english
+        let alert = NSAlert()
+        alert.messageText = en ? "Backfill punch" : "补打卡"
+        alert.informativeText = en
+            ? "Forgot to punch? Fix it here — today's stats update accordingly."
+            : "忘记打卡了？在这里补，今日统计会跟着修正。"
+        alert.addButton(withTitle: en ? "Backfill clock-in" : "补上班时间")
+        alert.addButton(withTitle: en ? "Backfill clock-out" : "补下班时间")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        switch runAlertFront(alert) {
+        case .alertFirstButtonReturn: backfillClockInDialog()
+        case .alertSecondButtonReturn: backfillClockOutDialog()
+        default: return
+        }
+    }
+
+    private func backfillClockInDialog() {
+        let en = L == .english
+        let duty = DutyManager.shared
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "HH:mm"
+        let alert = NSAlert()
+        alert.messageText = en ? "Actual clock-in time (HH:mm)" : "实际上班时间（HH:mm）"
+        if let open = duty.openPeriod {
+            alert.informativeText = en
+                ? "Recorded clock-in is \(timeFmt.string(from: open.onDuty)); the missed span will count as work."
+                : "目前记录的上班时间是 \(timeFmt.string(from: open.onDuty))，补早后中间的时段会记为工作。"
+        } else {
+            alert.informativeText = en
+                ? "You'll be clocked in from that time, and work counts from there."
+                : "会按这个时间上班打卡，从那时起开始算工作时间。"
+        }
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let field = NSTextField(string: duty.openPeriod.map { timeFmt.string(from: $0.onDuty) } ?? "09:30")
+        field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
+        alert.accessoryView = field
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+        guard let parsed = parseHHMM(field.stringValue) else {
+            backfillTimeError(en ? "Use HH:mm, e.g. 09:15" : "请用 HH:mm 格式，例如 09:15")
+            return
+        }
+        let t = dateInCurrentWorkday(minutes: parsed)
+        guard t <= Date() else {
+            backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
+            return
+        }
+        if let open = duty.openPeriod, t >= open.onDuty {
+            backfillTimeError(en
+                ? "That's not earlier than the recorded clock-in (\(timeFmt.string(from: open.onDuty)))."
+                : "没有比已记录的上班时间（\(timeFmt.string(from: open.onDuty))）更早。")
+            return
+        }
+        duty.backfillClockIn(at: t)
+        refreshMenu()
+        updateFocusMenuBar()
+    }
+
+    private func backfillClockOutDialog() {
+        let en = L == .english
+        let duty = DutyManager.shared
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "HH:mm"
+
+        if let open = duty.openPeriod {
+            // Still clocked in: back-dated clock-out; work after that time is dropped
+            let alert = NSAlert()
+            alert.messageText = en ? "Actual clock-out time (HH:mm)" : "实际下班时间（HH:mm）"
+            alert.informativeText = en
+                ? "You'll be clocked out at that time; nothing after it counts as work.\nIs this the final clock-out today?"
+                : "会按这个时间下班，之后的时间不再计入工作。\n这是今天最后一次下班吗？"
+            alert.addButton(withTitle: en ? "Done for today" : "今天到此结束")
+            alert.addButton(withTitle: en ? "Stepping out (may return)" : "暂时下班（可能还回来）")
+            alert.addButton(withTitle: en ? "Cancel" : "取消")
+            let field = NSTextField(string: timeFmt.string(from: Date()))
+            field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
+            alert.accessoryView = field
+            let isFinal: Bool
+            switch runAlertFront(alert) {
+            case .alertFirstButtonReturn: isFinal = true
+            case .alertSecondButtonReturn: isFinal = false
+            default: return
+            }
+            guard let parsed = parseHHMM(field.stringValue) else {
+                backfillTimeError(en ? "Use HH:mm, e.g. 18:30" : "请用 HH:mm 格式，例如 18:30")
+                return
+            }
+            let t = dateInCurrentWorkday(minutes: parsed)
+            guard t <= Date() else {
+                backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
+                return
+            }
+            guard t >= open.onDuty else {
+                backfillTimeError(en
+                    ? "That's before this period's clock-in (\(timeFmt.string(from: open.onDuty)))."
+                    : "比本次上班时间（\(timeFmt.string(from: open.onDuty)))还早。")
+                return
+            }
+            _ = focusManager.stop(at: t)
+            hideFocusHUD()
+            duty.clockOut(at: t, final: isFinal)
+            refreshMenu()
+            updateFocusMenuBar()
+            if !isReminding { setCatState(.sleeping) }
+            return
+        }
+
+        // Already clocked out: correct the day's last clock-out time
+        guard duty.periodsOn(day: Date()).contains(where: { $0.offDuty != nil }) else {
+            backfillTimeError(en ? "No clock-out today to correct." : "今天还没有可修正的下班记录。")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = en ? "Corrected clock-out time (HH:mm)" : "修正后的下班时间（HH:mm）"
+        alert.informativeText = en
+            ? "Moves today's last clock-out; work recorded after it is trimmed."
+            : "会把今天最后一次下班改到这个时间，之后多记的工作会被裁掉。"
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let field = NSTextField(string: timeFmt.string(from: Date()))
+        field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
+        alert.accessoryView = field
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+        guard let parsed = parseHHMM(field.stringValue) else {
+            backfillTimeError(en ? "Use HH:mm, e.g. 18:30" : "请用 HH:mm 格式，例如 18:30")
+            return
+        }
+        let t = dateInCurrentWorkday(minutes: parsed)
+        guard t <= Date() else {
+            backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
+            return
+        }
+        duty.amendLastClockOut(to: t)
+        refreshMenu()
+        updateFocusMenuBar()
+    }
+
     @objc private func clockOutFromMenu() {
         let en = L == .english
         let duty = DutyManager.shared
@@ -2938,7 +3265,6 @@ extension AppDelegate: ReminderManagerDelegate {
 
 extension AppDelegate: AlarmManagerDelegate {
     func alarmTriggered(_ alarm: AlarmItem, strength: ReminderStrength) {
-        guard !isReminding else { return }
         let pseudo = ReminderItem(
             id: alarm.id,
             name: alarm.name,
@@ -2948,6 +3274,7 @@ extension AppDelegate: AlarmManagerDelegate {
             enabled: true
         )
         if strength == .hard {
+            guard !isReminding else { return }
             activeHardAlarmItem = alarm
             showHardReminder(pseudo)
         } else {
