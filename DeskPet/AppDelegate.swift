@@ -2651,142 +2651,111 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         runAlertFront(alert)
     }
 
+    // One dialog, both ends: the user punches whenever they remember, so
+    // neither time is locked against the other beyond "out ≥ in" — and even
+    // that is fixed in place, with both fields still on screen.
     @objc private func backfillPunchDialog() {
         let en = L == .english
-        let alert = NSAlert()
-        alert.messageText = en ? "Backfill punch" : "补打卡"
-        alert.informativeText = en
-            ? "Forgot to punch? Fix it here — today's stats update accordingly."
-            : "忘记打卡了？在这里补，今日统计会跟着修正。"
-        alert.addButton(withTitle: en ? "Backfill clock-in" : "补上班时间")
-        alert.addButton(withTitle: en ? "Backfill clock-out" : "补下班时间")
-        alert.addButton(withTitle: en ? "Cancel" : "取消")
-        switch runAlertFront(alert) {
-        case .alertFirstButtonReturn: backfillClockInDialog()
-        case .alertSecondButtonReturn: backfillClockOutDialog()
-        default: return
-        }
-    }
-
-    private func backfillClockInDialog() {
-        let en = L == .english
         let duty = DutyManager.shared
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "HH:mm"
-        let alert = NSAlert()
-        alert.messageText = en ? "Actual clock-in time (HH:mm)" : "实际上班时间（HH:mm）"
-        if let open = duty.openPeriod {
-            alert.informativeText = en
-                ? "Recorded clock-in is \(timeFmt.string(from: open.onDuty)); the missed span will count as work."
-                : "目前记录的上班时间是 \(timeFmt.string(from: open.onDuty))，补早后中间的时段会记为工作。"
-        } else {
-            alert.informativeText = en
-                ? "You'll be clocked in from that time, and work counts from there."
-                : "会按这个时间上班打卡，从那时起开始算工作时间。"
-        }
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: en ? "Cancel" : "取消")
-        let field = NSTextField(string: duty.openPeriod.map { timeFmt.string(from: $0.onDuty) } ?? "09:30")
-        field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
-        alert.accessoryView = field
-        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
-        guard let parsed = parseHHMM(field.stringValue) else {
-            backfillTimeError(en ? "Use HH:mm, e.g. 09:15" : "请用 HH:mm 格式，例如 09:15")
-            return
-        }
-        let t = dateInCurrentWorkday(minutes: parsed)
-        guard t <= Date() else {
-            backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
-            return
-        }
-        if let open = duty.openPeriod, t >= open.onDuty {
-            backfillTimeError(en
-                ? "That's not earlier than the recorded clock-in (\(timeFmt.string(from: open.onDuty)))."
-                : "没有比已记录的上班时间（\(timeFmt.string(from: open.onDuty))）更早。")
-            return
-        }
-        duty.backfillClockIn(at: t)
-        refreshMenu()
-        updateFocusMenuBar()
-    }
+        let today = duty.periodsOn(day: Date())
+        let target = duty.openPeriod ?? today.last
 
-    private func backfillClockOutDialog() {
-        let en = L == .english
-        let duty = DutyManager.shared
-        let timeFmt = DateFormatter()
-        timeFmt.dateFormat = "HH:mm"
+        var inText = target.map { timeFmt.string(from: $0.onDuty) }
+            ?? String(format: "%02d:%02d", settings.workWindowStart / 60, settings.workWindowStart % 60)
+        var outText = target?.offDuty.map { timeFmt.string(from: $0) } ?? ""
+        var isFinal = target?.offDutyFinal ?? true
 
-        if let open = duty.openPeriod {
-            // Still clocked in: back-dated clock-out; work after that time is dropped
+        while true {
             let alert = NSAlert()
-            alert.messageText = en ? "Actual clock-out time (HH:mm)" : "实际下班时间（HH:mm）"
-            alert.informativeText = en
-                ? "You'll be clocked out at that time; nothing after it counts as work.\nIs this the final clock-out today?"
-                : "会按这个时间下班，之后的时间不再计入工作。\n这是今天最后一次下班吗？"
-            alert.addButton(withTitle: en ? "Done for today" : "今天到此结束")
-            alert.addButton(withTitle: en ? "Stepping out (may return)" : "暂时下班（可能还回来）")
+            alert.messageText = en ? "Backfill punch" : "补打卡"
+            var info: String
+            if let t = target {
+                info = en
+                    ? "Editing the block that started at \(timeFmt.string(from: t.onDuty))\(t.offDuty == nil ? " (still on duty)" : "")."
+                    : "修改的是 \(timeFmt.string(from: t.onDuty)) 开始的这段上班\(t.offDuty == nil ? "（还在班上）" : "")。"
+            } else {
+                info = en ? "No punch today yet — enter when you actually started." : "今天还没打卡——填实际开始的时间。"
+            }
+            info += en
+                ? "\nEither time may move earlier or later. Leave clock-out blank if you're still working. Time pulled earlier counts as work; anything after the clock-out is trimmed."
+                : "\n两个时间都可以改早或改晚；还在上班就把下班留空。往前补的时段记为工作，下班之后多记的会裁掉。"
+            alert.informativeText = info
+            alert.addButton(withTitle: en ? "Save" : "保存")
             alert.addButton(withTitle: en ? "Cancel" : "取消")
-            let field = NSTextField(string: timeFmt.string(from: Date()))
-            field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
-            alert.accessoryView = field
-            let isFinal: Bool
-            switch runAlertFront(alert) {
-            case .alertFirstButtonReturn: isFinal = true
-            case .alertSecondButtonReturn: isFinal = false
-            default: return
+
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 86))
+            let inLabel = NSTextField(labelWithString: en ? "Clock-in" : "上班")
+            inLabel.frame = NSRect(x: 0, y: 60, width: 70, height: 20)
+            let inField = NSTextField(string: inText)
+            inField.placeholderString = "HH:mm"
+            inField.frame = NSRect(x: 76, y: 58, width: 90, height: 24)
+            let outLabel = NSTextField(labelWithString: en ? "Clock-out" : "下班")
+            outLabel.frame = NSRect(x: 0, y: 32, width: 70, height: 20)
+            let outField = NSTextField(string: outText)
+            outField.placeholderString = en ? "blank = still working" : "留空 = 还在上班"
+            outField.frame = NSRect(x: 76, y: 30, width: 180, height: 24)
+            let finalBox = NSButton(checkboxWithTitle: en ? "Final clock-out for today" : "这是今天最后一次下班", target: nil, action: nil)
+            finalBox.state = isFinal ? .on : .off
+            finalBox.frame = NSRect(x: 0, y: 2, width: 280, height: 20)
+            container.addSubview(inLabel)
+            container.addSubview(inField)
+            container.addSubview(outLabel)
+            container.addSubview(outField)
+            container.addSubview(finalBox)
+            alert.accessoryView = container
+            alert.window.initialFirstResponder = inField
+
+            guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+            inText = inField.stringValue.trimmingCharacters(in: .whitespaces)
+            outText = outField.stringValue.trimmingCharacters(in: .whitespaces)
+            isFinal = finalBox.state == .on
+
+            guard let inMin = parseHHMM(inText) else {
+                backfillTimeError(en ? "Clock-in: use HH:mm, e.g. 09:15" : "上班时间请用 HH:mm 格式，例如 09:15")
+                continue
             }
-            guard let parsed = parseHHMM(field.stringValue) else {
-                backfillTimeError(en ? "Use HH:mm, e.g. 18:30" : "请用 HH:mm 格式，例如 18:30")
-                return
+            let clockIn = dateInCurrentWorkday(minutes: inMin)
+            guard clockIn <= Date() else {
+                backfillTimeError(en ? "Clock-in \(inText) hasn't happened yet." : "上班时间 \(inText) 还没到呢。")
+                continue
             }
-            let t = dateInCurrentWorkday(minutes: parsed)
-            guard t <= Date() else {
-                backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
-                return
+            var clockOut: Date? = nil
+            if !outText.isEmpty {
+                guard let outMin = parseHHMM(outText) else {
+                    backfillTimeError(en ? "Clock-out: use HH:mm, e.g. 18:30" : "下班时间请用 HH:mm 格式，例如 18:30")
+                    continue
+                }
+                let out = dateInCurrentWorkday(minutes: outMin)
+                guard out <= Date() else {
+                    backfillTimeError(en ? "Clock-out \(outText) hasn't happened yet." : "下班时间 \(outText) 还没到呢。")
+                    continue
+                }
+                guard out >= clockIn else {
+                    backfillTimeError(en
+                        ? "Clock-out \(outText) is before clock-in \(inText). Adjust either one."
+                        : "下班 \(outText) 比上班 \(inText) 还早，改一下其中一个就行。")
+                    continue
+                }
+                clockOut = out
             }
-            guard t >= open.onDuty else {
-                backfillTimeError(en
-                    ? "That's before this period's clock-in (\(timeFmt.string(from: open.onDuty)))."
-                    : "比本次上班时间（\(timeFmt.string(from: open.onDuty)))还早。")
-                return
+
+            if clockOut != nil, focusManager.currentSession != nil {
+                _ = focusManager.stop(at: clockOut!)
+                hideFocusHUD()
             }
-            _ = focusManager.stop(at: t)
-            hideFocusHUD()
-            duty.clockOut(at: t, final: isFinal)
+            let result = duty.applyBackfill(clockIn: clockIn, clockOut: clockOut, final: isFinal)
             refreshMenu()
             updateFocusMenuBar()
-            if !isReminding { setCatState(.sleeping) }
+            switch result {
+            case .clockedOut:
+                if !isReminding { setCatState(.sleeping) }
+            case .clockedIn:
+                if catState == .sleeping { setCatState(.idle) }
+            }
             return
         }
-
-        // Already clocked out: correct the day's last clock-out time
-        guard duty.periodsOn(day: Date()).contains(where: { $0.offDuty != nil }) else {
-            backfillTimeError(en ? "No clock-out today to correct." : "今天还没有可修正的下班记录。")
-            return
-        }
-        let alert = NSAlert()
-        alert.messageText = en ? "Corrected clock-out time (HH:mm)" : "修正后的下班时间（HH:mm）"
-        alert.informativeText = en
-            ? "Moves today's last clock-out; work recorded after it is trimmed."
-            : "会把今天最后一次下班改到这个时间，之后多记的工作会被裁掉。"
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: en ? "Cancel" : "取消")
-        let field = NSTextField(string: timeFmt.string(from: Date()))
-        field.frame = NSRect(x: 0, y: 0, width: 100, height: 24)
-        alert.accessoryView = field
-        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
-        guard let parsed = parseHHMM(field.stringValue) else {
-            backfillTimeError(en ? "Use HH:mm, e.g. 18:30" : "请用 HH:mm 格式，例如 18:30")
-            return
-        }
-        let t = dateInCurrentWorkday(minutes: parsed)
-        guard t <= Date() else {
-            backfillTimeError(en ? "That time is in the future." : "这个时间还没到呢。")
-            return
-        }
-        duty.amendLastClockOut(to: t)
-        refreshMenu()
-        updateFocusMenuBar()
     }
 
     @objc private func clockOutFromMenu() {

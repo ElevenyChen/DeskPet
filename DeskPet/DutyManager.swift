@@ -100,44 +100,167 @@ class DutyManager {
 
     // MARK: - Backfill (补打卡)
 
-    // Forgot to clock in: pull the open period's start back to `t` and credit
-    // the missed span as one work segment; if off duty, clock in back-dated
-    // (the stretch then counts from `t`).
-    func backfillClockIn(at t: Date) {
-        if let open = openPeriod {
-            guard t < open.onDuty else { return }
-            let missedEnd = open.onDuty
-            var list = periods
-            if let idx = list.firstIndex(where: { $0.id == open.id }) {
-                list[idx].onDuty = t
-                periods = list
-            }
-            settings.appendWorkSegment(WorkSegment(id: UUID(), start: t, end: missedEnd, kind: .mixed, note: "补打卡"))
-        } else {
-            clockIn(at: t)
-        }
+    enum BackfillResult {
+        case clockedIn      // block (re)opened: still on duty
+        case clockedOut(final: Bool)
     }
 
-    // Forgot to clock out: move the day's last recorded clock-out back to `t`
-    // and trim work segments that spill past it.
-    func amendLastClockOut(to t: Date) {
-        let day = DutyManager.workdayKey(for: t)
+    // One edit covering BOTH ends of the current duty block (the open one,
+    // else today's last, else a new one): 上班 `clockIn`, 下班 `clockOut`
+    // (nil = still on duty). Either end may move earlier or later — the user
+    // punches whenever they remember, so nothing is locked. Other blocks on
+    // the same day are trimmed to make room, the span pulled earlier than the
+    // old clock-in is credited as work, and segments/breaks are clipped to the
+    // resulting duty envelope so totals can't double-count.
+    @discardableResult
+    func applyBackfill(clockIn: Date, clockOut: Date?, final: Bool) -> BackfillResult {
+        let day = DutyManager.workdayKey(for: clockIn)
         var list = periods
-        guard let idx = list.indices.reversed().first(where: {
-            list[$0].offDuty != nil && DutyManager.workdayKey(for: list[$0].onDuty) == day
-        }) else { return }
-        list[idx].offDuty = max(t, list[idx].onDuty)
-        list[idx].offDutyInferred = false
-        periods = list
-        var segs = settings.workSegments
-        segs.removeAll { DutyManager.workdayKey(for: $0.start) == day && $0.start >= t }
-        var changed = false
-        for i in segs.indices where DutyManager.workdayKey(for: segs[i].start) == day && segs[i].end > t {
-            segs[i].end = t
-            changed = true
+        var target: DutyPeriod
+        var isNew = false
+        if let idx = list.lastIndex(where: { $0.offDuty == nil }) {
+            target = list.remove(at: idx)
+        } else if let idx = list.indices.reversed().first(where: { DutyManager.workdayKey(for: list[$0].onDuty) == day }) {
+            target = list.remove(at: idx)
+        } else {
+            target = DutyPeriod(id: UUID(), onDuty: clockIn, offDuty: nil, offDutyInferred: false)
+            isNew = true
         }
-        if changed || segs.count != settings.workSegments.count {
-            settings.workSegments = segs
+        let wasOpen = target.offDuty == nil
+        let oldOnDuty = target.onDuty
+        let oldOffDuty = target.offDuty
+        target.onDuty = clockIn
+        target.offDuty = clockOut
+        target.offDutyInferred = false
+        target.offDutyFinal = clockOut == nil ? nil : final
+
+        // Other blocks on the same day give way to what the user typed
+        let newEnd = clockOut ?? Date.distantFuture
+        var kept: [DutyPeriod] = []
+        for var p in list {
+            guard DutyManager.workdayKey(for: p.onDuty) == day else { kept.append(p); continue }
+            let pEnd = p.offDuty ?? Date()
+            if pEnd <= clockIn || p.onDuty >= newEnd { kept.append(p); continue }   // disjoint
+            if p.onDuty >= clockIn && pEnd <= newEnd { continue }                   // swallowed
+            if p.onDuty < clockIn {
+                p.offDuty = clockIn                                                 // keep the head
+            } else {
+                p.onDuty = newEnd                                                   // keep the tail
+            }
+            kept.append(p)
+        }
+        kept.append(target)
+        kept.sort { $0.onDuty < $1.onDuty }
+        periods = kept
+
+        // ── Work segments ──
+        var segs = settings.workSegments
+        if clockIn < oldOnDuty {
+            // Missed span before the old clock-in counts as work
+            segs.append(WorkSegment(id: UUID(), start: clockIn, end: oldOnDuty, kind: .mixed, note: "补打卡"))
+        }
+        if isNew, let out = clockOut {
+            // Brand-new block entered after the fact: the whole span is work
+            segs.append(WorkSegment(id: UUID(), start: clockIn, end: out, kind: .mixed, note: "补打卡"))
+        }
+
+        // ── Running stretch / breaks ──
+        let result: BackfillResult
+        if let out = clockOut {
+            if let start = stretchStart {
+                if start < out {
+                    segs.append(WorkSegment(id: UUID(), start: start, end: out, kind: .mixed, note: ""))
+                }
+                stretchStart = nil
+            }
+            var brks = breaks
+            if let idx = brks.lastIndex(where: { $0.end == nil }) {
+                if brks[idx].start >= out { brks.remove(at: idx) } else { brks[idx].end = out }
+                breaks = brks
+            }
+            result = .clockedOut(final: final)
+        } else {
+            if !isOnBreak {
+                let base: Date
+                if let start = stretchStart {
+                    base = start
+                } else if isNew {
+                    base = clockIn                 // back-dated clock-in: counts from then
+                } else if wasOpen {
+                    base = Date()
+                } else {
+                    base = oldOffDuty ?? clockIn   // reopened: counts from where it was cut off
+                }
+                stretchStart = max(base, clockIn)
+            }
+            result = .clockedIn
+        }
+
+        settings.workSegments = DutyManager.clipped(segs, toDutyOn: day, periods: periods)
+        breaks = DutyManager.clipped(breaks, toDutyOn: day, periods: periods)
+        return result
+    }
+
+    // Segments on `day` must lie inside that day's duty envelope (the open
+    // block extends to now); pieces outside are dropped, overlaps are removed.
+    private static func clipped(_ segs: [WorkSegment], toDutyOn day: Date, periods: [DutyPeriod]) -> [WorkSegment] {
+        let blocks = periods
+            .filter { workdayKey(for: $0.onDuty) == day }
+            .map { ($0.onDuty, $0.offDuty ?? Date.distantFuture) }
+        var out: [WorkSegment] = []
+        for seg in segs {
+            guard workdayKey(for: seg.start) == day else { out.append(seg); continue }
+            for (bStart, bEnd) in blocks {
+                let s = max(seg.start, bStart), e = min(seg.end, bEnd)
+                guard e > s else { continue }
+                var piece = seg
+                piece.id = (s == seg.start && e == seg.end) ? seg.id : UUID()
+                piece.start = s
+                piece.end = e
+                out.append(piece)
+            }
+        }
+        return dedupeOverlaps(out)
+    }
+
+    private static func clipped(_ brks: [BreakPeriod], toDutyOn day: Date, periods: [DutyPeriod]) -> [BreakPeriod] {
+        let blocks = periods
+            .filter { workdayKey(for: $0.onDuty) == day }
+            .map { ($0.onDuty, $0.offDuty ?? Date.distantFuture) }
+        var out: [BreakPeriod] = []
+        for brk in brks {
+            guard workdayKey(for: brk.start) == day else { out.append(brk); continue }
+            let end = brk.end ?? Date.distantFuture
+            for (bStart, bEnd) in blocks {
+                let s = max(brk.start, bStart), e = min(end, bEnd)
+                guard e > s else { continue }
+                var piece = brk
+                piece.start = s
+                piece.end = (brk.end == nil && bEnd == Date.distantFuture) ? nil : e
+                out.append(piece)
+            }
+        }
+        return out
+    }
+
+    // Overlapping segments only ever come from repeated backfills; the true
+    // work time is their union. Later segments give way to earlier ones.
+    static func dedupeOverlaps(_ segs: [WorkSegment]) -> [WorkSegment] {
+        var out: [WorkSegment] = []
+        var frontier = Date.distantPast
+        for var seg in segs.sorted(by: { $0.start < $1.start }) {
+            if seg.start < frontier { seg.start = frontier }
+            guard seg.end.timeIntervalSince(seg.start) >= 60 else { continue }
+            frontier = max(frontier, seg.end)
+            out.append(seg)
+        }
+        return out
+    }
+
+    func removeOverlappingSegments() {
+        let cleaned = DutyManager.dedupeOverlaps(settings.workSegments)
+        if cleaned.count != settings.workSegments.count || zip(cleaned, settings.workSegments).contains(where: { $0.start != $1.start }) {
+            settings.workSegments = cleaned
         }
     }
 
@@ -226,6 +349,7 @@ class DutyManager {
     // A stretch left running from a previous app run: close it at the last
     // heartbeat instead of counting hours nobody worked.
     func reconcileStretchOnLaunch() {
+        removeOverlappingSegments()
         if let start = stretchStart {
             let heartbeat = max(settings.workHeartbeat ?? start, start)
             if Date().timeIntervalSince(heartbeat) > 10 * 60 {
