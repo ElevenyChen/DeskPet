@@ -1,8 +1,10 @@
 {
   "extras": {
-    "playing":      { "weight": 3, "duration": 15, "frameInterval": 0.5,  "wiggle": true },
-    "chasing_tail": { "weight": 2, "duration": 10, "frameInterval": 0.25 },
-    "belly_up":     { "weight": 2, "duration": 15, "frameInterval": 0.6 },
-    "grooming":     { "weight": 3, "duration": 20, "frameInterval": 0.7 }
+    "playing":      { "weight": 3, "duration": 90, "frameInterval": 0.5,  "wiggle": true },
+    "chasing_tail": { "weight": 2, "duration": 75, "frameInterval": 0.25 },
+    "belly_up":     { "weight": 2, "duration": 90, "frameInterval": 0.6 },
+    "grooming":     { "weight": 3, "duration": 90, "frameInterval": 0.7 },
+    "yawn":         { "when": "before_sleep", "frameInterval": 0.35 },
+    "stretch":      { "when": "after_sleep",  "frameInterval": 0.35 }
   }
 }
