@@ -229,7 +229,12 @@ struct WorkSegment: Codable, Identifiable {
     var kind: WorkKind
     var note: String
 
+    // Counted on the minute grid the log prints (HH:mm), so "09:00–09:24"
+    // reads 24 min and back-to-back segments add up to their span exactly —
+    // rounding each one separately made 09:00–09:24 show 25.
     var durationMinutes: Int {
-        max(0, Int(end.timeIntervalSince(start) / 60.0 + 0.5))
+        let s = (start.timeIntervalSinceReferenceDate / 60).rounded(.down)
+        let e = (end.timeIntervalSinceReferenceDate / 60).rounded(.down)
+        return max(0, Int(e - s))
     }
 }

@@ -83,8 +83,19 @@ class DutyManager {
         return DutyManager.workdayKey(for: open.onDuty) < DutyManager.workdayKey(for: Date()) ? open : nil
     }
 
+    // End of the last work segment recorded in that workday
+    func lastWorkEnd(inWorkdayOf date: Date) -> Date? {
+        segmentsOn(day: date).map { $0.end }.max()
+    }
+
     func close(id: UUID, at date: Date, inferred: Bool) {
-        endBreak(at: date)
+        // A break still open past the clock-out ends there; one that only began
+        // afterwards (went on break, never came back) isn't part of this day at all
+        var brks = breaks
+        if let idx = brks.lastIndex(where: { $0.end == nil }) {
+            if brks[idx].start >= date { brks.remove(at: idx) } else { brks[idx].end = date }
+            breaks = brks
+        }
         if let start = stretchStart, start < date {
             closeStretch(at: date, kind: .mixed)
         } else {
@@ -115,6 +126,13 @@ class DutyManager {
     @discardableResult
     func applyBackfill(clockIn: Date, clockOut: Date?, final: Bool) -> BackfillResult {
         let day = DutyManager.workdayKey(for: clockIn)
+        // A block left open from an earlier workday is NOT today's block: moving
+        // its clock-in to today would erase that day and leave its overnight
+        // break swallowing this morning. Close it at its last recorded work.
+        // (The dialog asks about it first; this is the safety net.)
+        if let stale = openPeriod, DutyManager.workdayKey(for: stale.onDuty) < day {
+            close(id: stale.id, at: lastWorkEnd(inWorkdayOf: stale.onDuty) ?? stale.onDuty, inferred: true)
+        }
         var list = periods
         var target: DutyPeriod
         var isNew = false
@@ -156,8 +174,19 @@ class DutyManager {
         // ── Work segments ──
         var segs = settings.workSegments
         if clockIn < oldOnDuty {
-            // Missed span before the old clock-in counts as work
-            segs.append(WorkSegment(id: UUID(), start: clockIn, end: oldOnDuty, kind: .mixed, note: "补打卡"))
+            // Missed span before the old clock-in counts as work — and it is
+            // the SAME block the user clocked in for, just started earlier. So
+            // stretch whatever began at the old clock-in back to the new one
+            // (running stretch, or its already-closed first segment) instead of
+            // logging a separate 混合「补打卡」 piece in front of it.
+            let startsAtOldClockIn: (Date) -> Bool = { abs($0.timeIntervalSince(oldOnDuty)) < 60 }
+            if let start = stretchStart, startsAtOldClockIn(start) {
+                stretchStart = clockIn
+            } else if let idx = segs.firstIndex(where: { startsAtOldClockIn($0.start) }) {
+                segs[idx].start = clockIn
+            } else {
+                segs.append(WorkSegment(id: UUID(), start: clockIn, end: oldOnDuty, kind: .mixed, note: "补打卡"))
+            }
         }
         if isNew, let out = clockOut {
             // Brand-new block entered after the fact: the whole span is work

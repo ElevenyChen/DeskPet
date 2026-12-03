@@ -2625,6 +2625,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func endBreakFromMenu() {
         let duty = DutyManager.shared
+        // "Back to work" the morning after: that break belongs to a day that
+        // was never clocked out. Settle it; today starts with a fresh clock-in.
+        if duty.staleOpenPeriod() != nil {
+            checkStaleDutyOnLaunch()
+            return
+        }
         duty.endBreak()
         duty.stretchStart = Date()
         refreshMenu()
@@ -2659,6 +2665,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let duty = DutyManager.shared
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "HH:mm"
+        // Yesterday's block still open → settle it first; otherwise this dialog
+        // would be editing yesterday's block with today's times
+        checkStaleDutyOnLaunch()
         let today = duty.periodsOn(day: Date())
         let target = duty.openPeriod ?? today.last
 
@@ -2830,6 +2839,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     promptIdleClassification(since: start, minutes: minutes)
                 }
             }
+        } else if duty.staleOpenPeriod() != nil {
+            // Went on break last night and never clocked out; now it's a new
+            // workday. Once the user is back at the keyboard, settle yesterday
+            // first instead of asking "still on break?" about a 10-hour break.
+            if idle < 120 { checkStaleDutyOnLaunch() }
         } else if let currentBreak = duty.openBreak {
             // On break, but the keyboard/mouse look busy → probably forgot to resume
             let breakMin = Int(Date().timeIntervalSince(currentBreak.start) / 60)
@@ -2949,9 +2963,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
 
+    // Also runs mid-session: the app often stays open overnight, so "forgot to
+    // clock out" can't only be a launch-time check.
     private func checkStaleDutyOnLaunch() {
         let duty = DutyManager.shared
         guard let stale = duty.staleOpenPeriod() else { return }
+        idlePromptActive = true
+        defer { idlePromptActive = false }
         let en = L == .english
         let cal = Calendar.current
         let staleWindow = DutyManager.workdayInterval(containing: stale.onDuty)
