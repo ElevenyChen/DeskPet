@@ -96,7 +96,10 @@ DeskPet/
 └── Sprites/                # Custom PNG frames by state
     ├── icon/               # App icon source
     ├── idle/               # Idle (supports action group subfolders)
-    ├── lying_down/         # Lying down + sleeping (shared sprites, code adds zzZ)
+    ├── lying_down/         # Lying down; also sleeping when sleeping/ has no frames
+    ├── sleeping/           # Optional deep-sleep poses (action groups, code adds zzZ)
+    ├── yawn/               # Transition played once before falling asleep
+    ├── stretch/            # Transition played once after waking up
     ├── walk_right/         # Walking right
     ├── walk_left/          # Walking left
     ├── reminder/           # Reminder animation

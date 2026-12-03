@@ -216,6 +216,8 @@ class SettingsManager {
     private struct WorkLogExport: Codable {
         let segments: [WorkSegment]
         let deepFocus: [FocusSession]
+        let daySummaries: [String: String]
+        let periodSummaries: [String: String]
     }
 
     // Mirror the log to ~/Library/Application Support/DeskPet/worklog.json —
@@ -228,7 +230,7 @@ class SettingsManager {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let export = WorkLogExport(segments: workSegments, deepFocus: focusSessions)
+        let export = WorkLogExport(segments: workSegments, deepFocus: focusSessions, daySummaries: daySummaries, periodSummaries: periodSummaries)
         if let data = try? encoder.encode(export) {
             try? data.write(to: dir.appendingPathComponent("worklog.json"))
         }
@@ -316,6 +318,23 @@ class SettingsManager {
         }
     }
 
+    // What the running stretch was declared as up front (nil = nothing declared)
+    var activeBlockKind: WorkKind? {
+        get { (defaults.object(forKey: "activeBlockKind") as? Int).flatMap { WorkKind(rawValue: $0) } }
+        set {
+            if let kind = newValue {
+                defaults.set(kind.rawValue, forKey: "activeBlockKind")
+            } else {
+                defaults.removeObject(forKey: "activeBlockKind")
+            }
+        }
+    }
+
+    var activeBlockNote: String {
+        get { defaults.string(forKey: "activeBlockNote") ?? "" }
+        set { defaults.set(newValue, forKey: "activeBlockNote") }
+    }
+
     // Updated every ~30s while on duty; lets a relaunch close dangling stretches sanely
     var workHeartbeat: Date? {
         get { defaults.object(forKey: "workHeartbeat") as? Date }
@@ -326,6 +345,45 @@ class SettingsManager {
                 defaults.removeObject(forKey: "workHeartbeat")
             }
         }
+    }
+
+    // One sentence per workday ("yyyy-MM-dd" of the 5am-boundary workday) —
+    // the record of what got done, written at clock-out.
+    var daySummaries: [String: String] {
+        get { defaults.dictionary(forKey: "daySummaries") as? [String: String] ?? [:] }
+        set {
+            defaults.set(newValue, forKey: "daySummaries")
+            exportWorkLog()
+        }
+    }
+
+    // One sentence per week / month / year, written at wrap-up (or any time
+    // while that period is still current). Keys: "W:yyyy-MM-dd" (the week's
+    // Monday), "M:yyyy-MM", "Y:yyyy".
+    var periodSummaries: [String: String] {
+        get { defaults.dictionary(forKey: "periodSummaries") as? [String: String] ?? [:] }
+        set {
+            defaults.set(newValue, forKey: "periodSummaries")
+            exportWorkLog()
+        }
+    }
+
+    // Last month ("yyyy-MM") / year ("yyyy") that has been wrapped up and frozen.
+    var monthWrappedThrough: String? {
+        get { defaults.string(forKey: "monthWrappedThrough") }
+        set { defaults.set(newValue, forKey: "monthWrappedThrough") }
+    }
+
+    var yearWrappedThrough: String? {
+        get { defaults.string(forKey: "yearWrappedThrough") }
+        set { defaults.set(newValue, forKey: "yearWrappedThrough") }
+    }
+
+    // Last workday ("yyyy-MM-dd") whose summary is frozen — set when a weekly
+    // recap is accepted; everything up to and including it is read-only.
+    var summaryLockedThrough: String? {
+        get { defaults.string(forKey: "summaryLockedThrough") }
+        set { defaults.set(newValue, forKey: "summaryLockedThrough") }
     }
 
     var dutyPeriods: [DutyPeriod] {

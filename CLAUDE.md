@@ -32,7 +32,10 @@ DeskPet/
 └── Sprites/                # 内置「default」皮肤：PNG 帧（按文件夹分状态，支持动作组）
     ├── icon/               # App 图标（同步到 Assets.xcassets）
     ├── idle/               # 待机（支持动作组子文件夹，如 blink/, tail/）
-    ├── lying_down/         # 趴下 + 睡觉共用（sleeping 复用此文件夹，代码叠加 zzZ）
+    ├── lying_down/         # 趴下 + 睡觉共用的姿势池（动作组：front/, side/, curl/ …）；趴着无 zzZ，入睡后同一姿势叠加 zzZ
+    ├── sleeping/           # 内置皮肤留空（姿势都放 lying_down/）；外部皮肤想要「只在睡着时出现」的姿势才用它
+    ├── yawn/               # 过渡：入睡前播一遍（skin.json when=before_sleep）
+    ├── stretch/            # 过渡：醒来后播一遍（skin.json when=after_sleep）
     ├── walk_right/         # 右走侧面视角
     ├── walk_left/          # 左走侧面视角
     ├── reminder/           # 提醒动画
@@ -43,6 +46,8 @@ DeskPet/
     ├── belly_up/           # 翻肚皮
     ├── grooming/           # 舔毛（舔爪子、舔毛）
     └── paw_print/          # 爪印
+DeskPet/Sounds/             # 顶层音频 = 随机猫叫池（多放几个就随机播）
+    └── yawn/               # 子文件夹 = 同名额外动作的专属音效（动作开始时随机播一个）
 
 ~/Library/Application Support/DeskPet/Skins/<name>/   # 外部皮肤（不入仓库，无需重新编译）
     ├── skin.json           # 可选：aliases（自有文件夹名 → 核心状态）+ extras（额外动作参数）
@@ -57,10 +62,12 @@ DeskPet/
 
 ### 猫咪行为
 - **待机** → 像素猫坐姿，支持多动作组随机切换（如眨眼组、尾巴组）
-- **趴下** → 闲置 ~25s 后趴下，支持正面/侧面动作组
-- **睡觉** → 趴着 ~25s 后入睡，复用 lying_down sprite + 代码叠加浮动 zzZ 动画
+- **趴下** → 安静 30~50s 后趴下，从 `lying_down/` 的动作组里随机选一个姿势（front / side / curl …），不冒 zzZ
+- **睡觉** → 趴下和睡觉是两个状态、共用一个姿势池：趴着 1.5~5 分钟后 70% 入睡（30% 直接起来），入睡**沿用趴着时的那个姿势**并叠加浮动 zzZ（只有深睡冒 zzZ），深睡 4~10 分钟后醒。新睡姿 = 在 `lying_down/` 里加一个动作组文件夹。（皮肤若另有 `sleeping/` 帧，则入睡时改从那里随机选）
+- **过渡动作** → 自己入睡前播 `when: before_sleep` 的额外动作（内置 yawn），醒来播 `when: after_sleep`（内置 stretch），都只播一遍；没有对应文件夹帧时直接切状态
+- **猫不看人的工作状态**（设计原则）→ 人在上班、休息还是 Deep Focus，猫都照常睡觉、玩、走动；行为循环不读 duty 状态，上班/下班打卡都不改变猫在干什么（只叫一声）。切换提醒模式（含超级免打扰）也不动猫的状态。不要加「工作时猫就 X」「下班猫就 Y」「免打扰猫就睡」这类联动；猫只按自己的行为循环来，外部只有拖拽、点击和提醒动画会打断它
 - **走路** → 侧面视角像素猫，留爪印，每次随机速度 + 加速/减速曲线
-- **额外动作（皮肤定义）** → 随机从 idle 触发，播放皮肤里任意非核心文件夹的帧，到时长后恢复 idle。内置皮肤通过 `Sprites/skin.json` 提供四个：玩耍 playing（权重3/15s/0.5s 帧/左右小碎步）、追尾巴 chasing_tail（2/10s/0.25s）、翻肚皮 belly_up（2/15s/0.6s）、舔毛 grooming（3/20s/0.7s）
+- **额外动作（皮肤定义）** → 随机从 idle 触发，播放皮肤里任意非核心文件夹的帧，到时长后恢复 idle。内置皮肤通过 `Sprites/skin.json` 提供四个，每次 1~2 分钟：玩耍 playing（权重3/90s/0.5s 帧/左右小碎步）、追尾巴 chasing_tail（2/75s/0.25s）、翻肚皮 belly_up（2/90s/0.6s）、舔毛 grooming（3/90s/0.7s）
 - **提醒** → 像素猫提醒动画
 - **被拎** → 拖拽时窗口拉高 1.3x，支持多动作组（正面/侧面）
 - **攻击** → 点击猫咪 5-15 次（随机阈值）后挥爪攻击动画，~2.5s 后恢复（无素材时回退显示 "!"）
@@ -89,24 +96,34 @@ DeskPet/
 - 提醒强度由「当前模式」全局控制：
   - **正常模式** → 强提醒：窗口放大 + 遮罩 + 必须操作
   - **安静模式** → 软提醒：猫头上方气泡 + OK 按钮，点掉才消失（不会自动消失）；多条软提醒往上叠成一栈（旧的贴近猫、新的在上，上方放不下就往猫下方叠），同一提醒重复触发合并显示「×N」而不是再加一条；软气泡不设 isReminding，猫照常活动、可拖拽，气泡跟着猫走，也不阻塞其他提醒；强提醒期间整栈暂时隐藏，结束后恢复；按钮文字默认「OK」，Deep Focus 到点那条传「收到！/Nice!」
-  - **超级免打扰** → 不提醒，猫一直睡觉
+  - **超级免打扰** → 不提醒、猫不出声（猫叫和动作音效都静音），猫照常活动，不会被强制睡觉
 
 ### 工作状态系统（state-first，2026-08 重构）
 - **打卡上班 → 自动计时**，不再需要开计时器证明"在工作"；Clock in / Break / Clock out 三状态
 - 活跃工作段（WorkSegment）自动累计：上班或从休息回来 → stretch 开始；休息/下班 → stretch 结束并落一段记录
-- **分类后置**：切休息、下班、Deep Focus 结束时都弹「这段主要在干什么」选择框（默认选中 Mixed，回车即确认；Deep Focus 结束后自动开新段继续计）；粗分类 WorkKind：🌀混合/统筹（默认）/ 📚研究写作 / 📮行政 / 🧑‍🏫教学 / 📦其他 / ❓待定
-- **Deep Focus 降级为可选工具**（openDeepFocus）：只选时长（25/40/50/90/不限/自定义）+ 备注，不选类别；开始 = 软 toast（无按钮，8s 自动消失）+猫叫（永远轻），到点 = 跟随全局模式提醒；HUD 显示 🎯 剩余/已用时间；软气泡/toast 不设 isReminding 所以猫可拖拽，只有普通强提醒锁定拖拽
-- **上班轻快**（猫叫一声即开始）、**final 下班**：猫叫 + 猫睡觉 + 自动弹出工作统计窗口（今日页）作为收工仪式，不走动画（动画曾导致 isReminding 卡死、拦截所有 idle 弹窗）
+- **区块先定（事前声明 + 事后确认）**：上班打卡、休息回来（含工作时间窗到点的上班提示）都先弹 `askBlockIntent`「这段时间主要做什么」——5 个单选（`WorkKind.plannable`，不含待定）+ 可选一句话备注，默认选中 Mixed 回车即开始，数字键 1–5 / ↑↓ 直接选（`BlockPickerView` 是对话框 first responder，Tab 才进备注框），取消 = 不打卡/继续休息。声明存 `activeBlockKind` / `activeBlockNote`（`DutyManager.blockKind/blockNote/setBlock`），开始时猫头出一条 toast「这段：📚 …」
+- **切换区块**（菜单「🔀 切换区块…」，在班且未休息时显示）：同一个选择框；旧段按声明的类别直接落记录（不再追问），新段从现在计；声明不到 1 分钟就切 = 改正，不落 0 分钟段。中途不做任何「还在做 X 吗」的打断
+- **结束时**（切休息 / 下班，`closeStretchWithPrompt`）：声明了具体类别 → 只问「这段按计划做了吗？」（回车 = 是；「跑偏了…」再弹分类框选实际类别）；声明 Mixed 或没声明 → 原来的事后分类框（默认 Mixed）。`WorkSegment.plannedKind`（可选，旧数据为 nil）记计划类别，`kind` 记实际类别，`drifted` = 声明了具体类别但实际不同；统计多一行「预定区块：按计划 N 段 · 跑偏 M 段」，跑偏的段在记录里标「（计划 📚）」
+- `closeStretch(at:kind:note:keepBlock:)`：kind/note 缺省用声明值；默认关段即清掉区块声明，idle 回来「算休息」是打断不是换事，传 `keepBlock: true` 沿用原区块；Deep Focus 开始（未上班/休息中直接开）和「休息中其实一直在工作」不问，区块为 nil 按 Mixed 显示
+- 粗分类 WorkKind：🌀混合/统筹（默认）/ 📚研究写作 / 📮行政 / 🧑‍🏫教学 / 📦其他 / ❓待定（仅事后）
+- **Deep Focus 降级为可选工具**（openDeepFocus）：只选时长（25/40/50/90/不限/自定义）+ 备注，不选类别，是区块里的计时叠加层——结束/到点不再弹分类框、不切段，区块继续计；开始 = 软 toast（无按钮，8s 自动消失）+猫叫（永远轻），到点 = 跟随全局模式提醒；HUD 显示 🎯 剩余/已用时间；软气泡/toast 不设 isReminding 所以猫可拖拽，只有普通强提醒锁定拖拽
+- **上班轻快**（猫叫一声即开始）、**final 下班**：猫叫 + 自动弹出工作统计窗口（今日页）作为收工仪式（猫不再跟着睡觉），不走动画（动画曾导致 isReminding 卡死、拦截所有 idle 弹窗）
 - 所有对话框走 runAlertFront（NSApp.activate + window.level = .floating）保证置顶置前——菜单栏 app 直接 runModal 会沉底
 - **Idle 检测**（CGEventSource.secondsSinceLastEventType 多事件类型取 min，无需权限，30s 轮询）：
   - 键鼠 30+ 分钟无活动 → 标记 idle candidate，不自动动数据；回来时问「刚才 X 分钟算休息吗？」→ 算休息则 stretch 在离开时刻截断、补插 BreakPeriod、从现在重新计
   - 2 小时+ 无活动 → 问「结束今天吗？」（下班时间记为离开时刻）/ 算休息 / 还在工作；永不自动下班
   - 反向保护：休息中但键鼠持续活跃且已休息 30+ 分钟 → 问「还在休息吗？」（其实一直在工作=整段回溯转工作 / 现在回来 / 还在休息），每 30 分钟最多问一次
 - 心跳 workHeartbeat 每 30s 更新（在班时）；启动时 reconcileStretchOnLaunch 把陈旧 stretch 按最后心跳收尾；在班但无 stretch（迁移/恢复）则从现在开始计
-- 菜单：状态行 🟢 WORKING · 今日累计 / 🟡 休息中 / ⚪️ 已下班；第二行 今日工作+在岗粗略+下次提醒 ETA；主操作蓝色加粗（上班打卡 / 回来继续工作 / 下班打卡）
-- 顶栏：工作中 ⏱~2.5h（今日累计，半小时制不跳秒）、Deep Focus 🎯mm:ss 秒表、休息 ☕️、下班无
+- 菜单：状态行 🟢 📚 研究 / 写作「备注」· 这段 47 分钟（当前区块）/ 🟡 休息中 / ⚪️ 已下班；第二行 今日工作+在岗粗略+下次提醒 ETA；主操作蓝色加粗（上班打卡 / 回来继续工作 / 下班打卡）
+- 顶栏：工作中 `🌀 47m | 3.5h`（区块 emoji + 这段已做多久，精确到分钟 | 今日累计，半小时制不跳秒）、Deep Focus 🎯mm:ss 秒表、休息 ☕️、下班无
 - 统计：Active work / 🎯 Deep Focus / 休息 / 最长连续在线 / 段数·平均 / duty blocks / 宣布下班后又开工 + 日形状条；周/月/年有平均实际工作、平均 duty span、平均下班时间等（2 小时强制休息提醒已移除，休息节奏交给可自定义的间隔提醒）
-- 数据：workSegments / activeStretchStart / workHeartbeat 存 UserDefaults；worklog.json 导出 {segments, deepFocus} 两组
+- **一句话记录，逐级打包**（成果留存，不是绩效；每天的东西不带着走）：四级各一句——天 `daySummaries[yyyy-MM-dd]`（5 点日界的 workday）、周/月/年 `periodSummaries`（键 `W:周一日期` / `M:yyyy-MM` / `Y:yyyy`）。`DutyManager.summary/setSummary`、`periodSummary/setPeriodSummary/isPeriodWrapped/markWrapped`
+  - **写**：下班打卡确认框带可选输入框（今天那句，预填已有内容）；菜单「📝 今日一句…」只写今天；工作统计窗口右上角按钮跟着当前页变——今日页写今日一句、本周/本月/今年页写当期那一句（`editStatsSummary` → `editPeriodSummary`），当期的句子在打包前随时可改
+  - **看**：统计每页顶部先是本页自己那句，再列下一级：本周页列每天、本月页列每周、今年页列每月（`summaryChildLines`）。月页不出现每天、年页不出现每周。只罗列，不打分、不统计填写率
+  - **打包**（`checkWrapUps`，挂 30s idle 定时器，有其他弹窗/强提醒时让路；顺序固定 周→月→年）：周一 5 点后弹「打包上周」= 列上周每天 + 一个输入框写上周一句；每月 1 号弹「打包上个月」= 列该月各周的一句 + 写月一句；元旦弹「打包 X 年」= 列各月 + 写年一句。「打包收下」后下一级和这一句都定稿（setter 拒写）；「稍后再看」保留草稿、1 小时后再弹；周打包多一个「先补写每天…」（`runSummaryEditor`，只列上周未定稿的日子）；平时回头改前几天走统计「本周」页的「补写每天…」按钮（只在本周页显示，列所有未定稿的日子，最多回溯 14 天）。没开 app 就顺延到下次运行；该期下一级没有任何句子（周还要求没上班记录）则静默定稿不弹
+  - **归属**：周固定周一→周日（`DutyManager.weekInterval`，不跟系统 locale——en_CN 默认周日起；统计「本周」页也用它）；一周算进它**周日**所在的月，这样 1 号时上个月的每一周都已完整并打包过
+  - **坑**：summary API 收「workday 内任意时刻」再过 `workdayKey`；裸的 workday key（00:00）在 5 点前，会被算成前一天——日期列表一律给当天正午（`DutyManager.noon(ofWorkday:)`）。定稿标记：天 `summaryLockedThrough`（= 周打包线）、`monthWrappedThrough`、`yearWrappedThrough`
+- 数据：workSegments / activeStretchStart / workHeartbeat / daySummaries / periodSummaries 及定稿标记存 UserDefaults；worklog.json 导出 {segments, deepFocus, daySummaries, periodSummaries} 四组
 - **5 点日界**（DutyManager.workdayKey/workdayInterval）：凌晨 5 点前算前一天——跨夜加班归前一晚、凌晨 final 下班不影响当天上午打卡、日/周/月/年统计按 5 点边界分组；「下次提醒」ETA 由 ReminderManager 自维护 nextFires（显示时按间隔自愈推进，睡眠唤醒后不再显示 ~0分）
 - 生活提醒（喝水/眼睛等间隔提醒 + 闹钟）完全独立于工作状态，常驻运行
 
@@ -156,8 +173,10 @@ DeskPet/
 - 每皮肤 `icon/0.png`、`paw_print/0.png` 可选，缺则回退 default 皮肤
 - 菜单「皮肤 / Skin」子菜单：列出皮肤 + 勾选当前 + 「打开皮肤文件夹…」（创建并在 Finder 中显示）；子菜单每次打开时重新扫描文件夹，放入新皮肤无需重启
 - **两层动作库**（skin.json，可选）：
-  - 第 1 层核心状态固定在代码里（`CatFrames.coreFolderNames`：idle / lying_down / walk_left / walk_right / reminder / dragged / attacking / clicked），皮肤按文件夹名提供；`"aliases": {"sleep": "lying_down", "celebrate": "reminder"}` 让皮肤保留自己的文件夹名（规范名存在且有帧时优先，否则找指向它的 alias）；缺的核心文件夹按原逻辑回退（hasDedicatedSprites 门控、idle 回退）
-  - 第 2 层额外动作是数据：皮肤根目录下任何非核心、非保留（icon/paw_print/sleeping）、非 alias 源的有帧文件夹自动成为待机随机动作，`CatFrames.extraActions()` 列出；`"extras": {"coding": {"weight": 5, "duration": 15, "frameInterval": 0.5, "wiggle": false}}` 可调（默认 weight 2 / duration 12s / 0.5s 帧 / 不晃；weight 0 = 禁用）。weight 是每 5s 待机 tick 相对概率（走路 = 6），duration 秒后回 idle
+  - 第 1 层核心状态固定在代码里（`CatFrames.coreFolderNames`：idle / lying_down / sleeping / walk_left / walk_right / reminder / dragged / attacking / clicked），皮肤按文件夹名提供；`"aliases": {"sleep": "lying_down", "celebrate": "reminder"}` 让皮肤保留自己的文件夹名（规范名存在且有帧时优先，否则找指向它的 alias）；缺的核心文件夹按原逻辑回退（hasDedicatedSprites 门控、idle 回退）
+  - 第 2 层额外动作是数据：皮肤根目录下任何非核心、非保留（icon/paw_print）、非 alias 源的有帧文件夹自动成为待机随机动作，`CatFrames.extraActions()` 列出；`"extras": {"coding": {"weight": 5, "duration": 15, "frameInterval": 0.5, "wiggle": false}}` 可调（默认 weight 2 / duration 90s / 0.5s 帧 / 不晃；weight 0 = 禁用）。weight 是每 5s 待机 tick 相对概率（走路 = 6），duration 秒后回 idle
+  - extras 还有两个可选字段：`"when": "idle" | "before_sleep" | "after_sleep"`（默认 idle = 待机随机；后两个是过渡，不参与随机，`CatFrames.transitionAction()` 按 weight 选一个）和 `"loop": false`（帧播一遍就结束，忽略 duration；idle 默认 true，过渡默认 false）。`startCustomAction(_:then:)` + `customActionNextState` 决定播完去哪（before_sleep → sleeping），`finishCustomAction()` 由帧定时器（播一遍）或行为循环（到时长）调用。before_sleep 的文件夹若有与当前趴姿同名的动作组（`yawn/side/`）优先用它
+  - `sleeping` 是核心状态：`frameDir` 找不到 sleeping 帧时回退 lying_down（`CatFrames.sleepingSharesLyingFrames`），此时 `setCatState(.sleeping)` 沿用趴着的动作组（`sleepPoseHint` 跨过渡动作保留）；`states.sleeping.frameInterval` 缺省时回退 `states.lying_down`
   - 行为循环里没有写死的动作分支：`CatState.custom` + `AppDelegate.currentCustomAction`，`startCustomAction()` → `setCatState(.custom)` 走同一套 group 选择 / 帧加载 / `resizeCatWindow`，所以每个动作可有不同宽高比
   - 内置 `Sprites/skin.json` 把 playing / chasing_tail / belly_up / grooming 声明为 extras，默认猫行为不变
   - `"states": {"idle": {"frameInterval": 0.1}}` 覆盖核心状态帧速（GIF 拆帧的皮肤通常要 0.1s）；`"rendering": "pixel" | "smooth"` 强制渲染方式，省略 = 放大 ≥2× 才用 nearest-neighbor；`"scale": 0.6` 皮肤级窗口大小倍率（与猫咪大小滑条相乘，`CatFrames.skinScale()`，满画布素材一般 0.5~0.7）；`"reminderScale": 2` 强提醒放大倍数（默认 3）
@@ -173,6 +192,7 @@ DeskPet/
 - 新增一个待机动作 = 新建一个文件夹放帧（可选在 skin.json 的 extras 里调权重/时长），不用改代码
 - `Sprites/icon/0.png` 替换图标，需用 sips 生成全套尺寸到 Assets.xcassets
 - **动作组**：在状态文件夹内创建子文件夹，每个子文件夹为一个动作组。切换状态时随机选择一个动作组播放。兼容旧的扁平布局
+- **新素材先压缩**：AI 出图常把光晕藏在全透明像素的 RGB 里，文件会大一倍；用 PIL 清掉 alpha=0 的 RGB、量化成 256 色调色板 PNG（`quantize(256, FASTOCTREE, 不抖动)` + `optimize`），1536×1024 一帧从 ~600KB–1MB 降到 ~70KB，显示尺寸下肉眼无差。画布保持 1536×1024 不裁剪（窗口按画布比例定大小，裁了猫会变大）；运行时内存与源图分辨率无关（加载时缩到显示尺寸再缓存）
 - **注意**：内置 `Sprites/` 添加新素材后必须 clean build（Cmd+Shift+K），增量 build 不会同步新资源文件；外部皮肤文件夹不需要 rebuild
 
 ## 关键实现细节
@@ -190,7 +210,7 @@ DeskPet/
 - `onDragEnd()` 调用 `layoutCatContent()` 恢复（不再硬编码 150x100）
 
 ### zzZ 睡觉动画
-- sleeping 状态复用 lying_down 的 sprite
+- sleeping 状态用 `sleeping/` 的帧，没有则复用 lying_down 的 sprite
 - `zzzLabel` 叠加在猫窗口内，sleeping 时显示 z → zZ → zZz 循环浮动
 - `startZzzAnimation()` / `stopZzzAnimation()` 在 setCatState 时自动管理
 
@@ -208,12 +228,19 @@ DeskPet/
 - ESC 键兜底关闭（keyCode 53）
 
 ### 行为循环
-- 5 秒 tick，idle → lyingDown → sleeping（+zzZ）→ idle 循环
-- 从 idle 状态随机触发：走路(权重 6)、冲刺(2)、换屏(1) + 皮肤 extras（内置：playing 3 / chasing_tail 2 / belly_up 2 / grooming 3）；每 tick 总体 1/8 概率动起来，再按权重分配
+- 5 秒 tick，idle → lyingDown →（yawn）→ sleeping（+zzZ）→（stretch）→ idle 循环，括号内是皮肤提供时才播的过渡
+- 从 idle 状态随机触发：走路(权重 6)、冲刺(2)、换屏(1) + 皮肤 extras（内置：playing 3 / chasing_tail 2 / belly_up 2 / grooming 3）；每 tick 总体 1/6 概率动起来，再按权重分配
+- 节奏（用户定的口味：像真猫一样爱睡，醒着时每个活动 1~2 分钟、多换花样）：`restTicks` 每段只在进入状态时掷一次（`restLimit` 在 `setCatState` 清空）——idle 安静 6~10 tick → 趴下；趴 18~60 tick → 70% 入睡 / 30% 起来；深睡 48~120 tick（4~10 分钟）→ 醒。`recentActivities` 记最近两个活动，下次挑选时排除，避免连着重复。模拟占比约 清醒 36% / 趴着 25% / 睡觉 39%，一次清醒约 4.6 分钟、3 个活动，每小时约 15 个活动。旧写法每 tick 重掷阈值、活动只有 10~20s，占比是 10% / 16% / 74%
 - 走路每次随机速度（2.5~8 pts/step）+ ease-in-out 加减速曲线
 - 额外动作进入 `CatState.custom`，`currentCustomAction` 记文件夹名，`customActionEndsAt`（duration ±20%）到点自动回 idle
-- 超级免打扰模式下猫直接进入 sleeping
+- 超级免打扰模式不影响行为循环（以前会强制 sleeping，已去掉）
 - 拖拽、提醒和攻击状态下行为循环暂停；custom 动作中只检查是否到时
+
+### 音效
+- `Sounds/` 顶层的音频文件（aiff/wav/mp3/m4a/caf）是随机猫叫池，`playRandomSound()` 每次随机挑一个（点击、拖拽、提醒、打卡等）；一个都没有时回退系统 Purr
+- `Sounds/<动作文件夹名>/` 是该额外动作的专属音效：`startCustomAction` 里 `playActionSound(extra.name)` 随机播一个，没有这个文件夹就不出声（不会回退成猫叫）。`Sounds/yawn/` 给打哈欠，`Sounds/stretch/`、`Sounds/playing/` 等同理，不用改代码
+- 都受「猫叫声音」开关和超级免打扰约束，音量 0.3；`Sounds/` 是 folder reference，加文件后同样要 clean build
+- Windows 版 SoundManager 只读顶层文件，子文件夹音效未移植
 
 ### 点击攻击
 - 每轮设定随机阈值 5-15 次点击
@@ -285,6 +312,7 @@ hdiutil create -volname DeskPet -srcfolder Build/Products/Release/DeskPet.app \
 9. **Xcode 增量 build 不同步新资源** — Sprites 文件夹内新增文件需 clean build 才会拷贝到 app bundle
 10. **onDragEnd 硬编码 150x100** — 拖拽后 imageView 缩小，改用 `layoutCatContent()` 动态计算
 11. **动作组初始化未设 currentSpriteGroup** — 首次 idle 不走 setCatState，需在 checkForPNGSprites 中手动设置
+12. **脚印和猫不在同一图层** — 脚印窗口曾写死 `.floating`，关掉「始终置顶」后猫是 `.normal`，脚印会浮在盖住猫的窗口上面；现在脚印 level 跟猫窗口一致并 `order(.below)` 排在猫下面，切换置顶时同步更新
 
 ## TBD
 

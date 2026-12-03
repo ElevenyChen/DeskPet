@@ -16,6 +16,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Skin-defined extra action while catState == .custom (see CatFrames.extraActions)
     private var currentCustomAction: CatFrames.ExtraAction?
     private var customActionEndsAt: Date?
+    // State a finished extra hands over to (.sleeping after a before_sleep transition)
+    private var customActionNextState: CatState = .idle
+    // lying_down group she was in when she started falling asleep
+    private var sleepPoseHint: String?
+    // How many behavior ticks the current idle / lying / sleeping spell
+    // lasts; rolled once per spell (restTicks), cleared on every state change
+    private var restLimit: Int?
+    // Last two idle-time activities, skipped on the next pick for variety
+    private var recentActivities: [String] = []
     private var currentActionName: String? { currentCustomAction?.name }
     private var zzzLabel: NSTextField!
     private var zzzTimer: Timer?
@@ -35,6 +44,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var walkAnimTimer: Timer?
     private var stateBeforeDrag: CatState?
     private var customSounds: [NSSound] = []
+    // Sounds/<action>/ pools, loaded the first time that extra action plays
+    private var actionSounds: [String: [NSSound]] = [:]
     private var clickCount = 0
     private var attackThreshold = Int.random(in: 5...15)
     private var playWiggleTimer: Timer?
@@ -47,6 +58,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var idleCandidateStart: Date?
     private var idleLongPromptShown = false
     private var idlePromptActive = false
+    private var summaryEditorDays: [Date] = []
+    private var summaryEditorDrafts: [Int: String] = [:]
+    private var summaryEditorIndex = 0
+    private weak var summaryEditorField: NSTextField?
+    private var weeklyRecapDeferredAt: Date?
+    private weak var statsEditButton: NSButton?
+    private weak var statsDaysButton: NSButton?
     private var lastBreakNudgeAt: Date?
     private var hardReminderButtonTitle: String?
     private var pendingOverlayItem: ReminderItem?
@@ -96,6 +114,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         idleCheckTimer = commonTimer(30, repeats: true) { [weak self] _ in
             self?.checkIdleState()
+            self?.checkWrapUps()
         }
         if focusManager.currentSession != nil {
             showFocusHUD()
@@ -171,6 +190,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let breakItem = NSMenuItem(title: en ? "☕️ Break (stepping away)" : "☕️ 休息 / 暂时离开", action: #selector(startBreakFromMenu), keyEquivalent: "")
                 breakItem.target = self
                 menu.addItem(breakItem)
+                let switchItem = NSMenuItem(title: en ? "🔀 Switch Block..." : "🔀 切换区块...", action: #selector(switchBlockFromMenu), keyEquivalent: "")
+                switchItem.target = self
+                menu.addItem(switchItem)
                 if focusManager.currentSession != nil {
                     let endFocus = NSMenuItem(title: en ? "🎯 End Deep Focus" : "🎯 结束 Deep Focus", action: #selector(endFocusFromMenu), keyEquivalent: "")
                     endFocus.target = self
@@ -194,6 +216,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let backfillItem = NSMenuItem(title: en ? "✍️ Backfill Punch..." : "✍️ 补打卡...", action: #selector(backfillPunchDialog), keyEquivalent: "")
         backfillItem.target = self
         menu.addItem(backfillItem)
+        let summaryItem = NSMenuItem(title: en ? "📝 Today in One Line..." : "📝 今日一句...", action: #selector(editDaySummary), keyEquivalent: "")
+        summaryItem.target = self
+        menu.addItem(summaryItem)
         let statsItem = NSMenuItem(title: en ? "Work Stats..." : "工作统计...", action: #selector(openWorkStats), keyEquivalent: "")
         statsItem.target = self
         menu.addItem(statsItem)
@@ -534,6 +559,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.setCatState(.idle)
                     return
                 }
+                // Play-once extras (transitions) end on their last frame
+                if self.catState == .custom, self.currentCustomAction?.loop == false, nextFrame >= pf.count {
+                    self.finishCustomAction()
+                    return
+                }
                 self.frameIndex = nextFrame % pf.count
                 self.catImageView.image = pf[self.frameIndex]
             } else {
@@ -546,6 +576,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.setCatState(.idle)
                     return
                 }
+                if self.catState == .custom, self.currentCustomAction?.loop == false, nextFrame >= frames.count {
+                    self.finishCustomAction()
+                    return
+                }
                 self.frameIndex = nextFrame % frames.count
                 self.catTextField.stringValue = frames[self.frameIndex]
             }
@@ -554,13 +588,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setCatState(_ state: CatState) {
         guard catState != state else { return }
+        restLimit = nil
+        let lyingGroup = catState == .lyingDown ? currentSpriteGroup : nil
         if state != .custom {
             currentCustomAction = nil
             customActionEndsAt = nil
+            customActionNextState = .idle
         }
         catState = state
         frameIndex = 0
         currentSpriteGroup = CatFrames.randomGroup(for: state, action: currentActionName)
+        // Sleeping on borrowed lying_down frames stays in the pose she was
+        // lying in (also across a before_sleep transition) instead of
+        // re-rolling the group; a skin's own sleeping/ poses are picked fresh.
+        // A transition with a group named like the lying pose (yawn/side/)
+        // plays that one.
+        switch state {
+        case .custom:
+            if let group = lyingGroup {
+                sleepPoseHint = group
+                if CatFrames.actionGroups(for: .custom, action: currentActionName).contains(group) {
+                    currentSpriteGroup = group
+                }
+            }
+        case .sleeping:
+            if CatFrames.sleepingSharesLyingFrames, let group = lyingGroup ?? sleepPoseHint,
+               CatFrames.actionGroups(for: .sleeping).contains(group) {
+                currentSpriteGroup = group
+            }
+            sleepPoseHint = nil
+        default:
+            sleepPoseHint = nil
+        }
         if usingPNG, let pf = CatFrames.pngFrames(for: state, group: currentSpriteGroup, action: currentActionName), !pf.isEmpty {
             catImageView.image = pf[0]
             if state != .dragged {
@@ -658,47 +717,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         walkTimer = commonTimer(5, repeats: true) { [weak self] _ in
             guard let self = self, !self.isReminding else { return }
             if self.catState == .dragged || self.catState == .clicked || self.catState == .attacking { return }
-            if self.settings.globalMode == .superDND {
-                if self.catState != .sleeping { self.setCatState(.sleeping) }
-                return
-            }
-
             self.idleCounter += 1
 
             // Auto-end skin-defined extra actions once their duration is up
             if self.catState == .custom {
                 if let end = self.customActionEndsAt, Date() >= end {
-                    self.idleCounter = 0
-                    self.setCatState(.idle)
+                    self.finishCustomAction()
                 }
                 return
             }
 
             // From idle: random activity
             if self.catState == .idle {
-                var actions: [(weight: Int, action: () -> Void)] = []
+                var actions: [(name: String, weight: Int, action: () -> Void)] = []
                 if self.settings.walkingEnabled {
-                    actions.append((6, { self.walkToRandomSpot() }))
-                    actions.append((2, { self.suddenRush() }))
+                    actions.append((":walk", 6, { self.walkToRandomSpot() }))
+                    actions.append((":rush", 2, { self.suddenRush() }))
                     if NSScreen.screens.count > 1 {
                         // rare: wander over to another display
-                        actions.append((1, { self.visitAnotherScreen() }))
+                        actions.append((":screen", 1, { self.visitAnotherScreen() }))
                     }
                 }
                 // Skin-defined extras (built-in skin: playing / chasing_tail /
                 // belly_up / grooming via Sprites/skin.json)
-                for extra in CatFrames.extraActions() {
-                    actions.append((extra.weight, { self.startCustomAction(extra) }))
+                for extra in CatFrames.idleActions() {
+                    actions.append((extra.name, extra.weight, { self.startCustomAction(extra) }))
                 }
+                // Variety: don't repeat either of the last two activities
+                // while there is something else to do
+                let fresh = actions.filter { !self.recentActivities.contains($0.name) }
+                if !fresh.isEmpty { actions = fresh }
                 if !actions.isEmpty {
                     let totalWeight = actions.reduce(0) { $0 + $1.weight }
-                    // 1-in-8 per tick: calm cat, mostly resting between activities
-                    let roll = Int.random(in: 0..<totalWeight * 8)
+                    // 1-in-6 per tick while she is up
+                    let roll = Int.random(in: 0..<totalWeight * 6)
                     var cumulative = 0
-                    for (weight, action) in actions {
+                    for (name, weight, action) in actions {
                         cumulative += weight
                         if roll < cumulative {
                             self.idleCounter = 0
+                            self.recentActivities = Array((self.recentActivities + [name]).suffix(2))
                             action()
                             return
                         }
@@ -706,35 +764,74 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            // After ~30-50s idle → lie down (light sleep, no zzZ)
-            if self.catState == .idle && self.idleCounter >= Int.random(in: 6...10) {
+            // Pacing: an awake spell is ~3 activities of one to two minutes
+            // each, then a long rest — roughly awake 36%, lying 26%, asleep 38%
+            // (was 10 / 16 / 74 when the limits were re-rolled every tick).
+
+            // Quiet for 30-50s → lie down (dozing, no zzZ)
+            if self.catState == .idle && self.idleCounter >= self.restTicks(6...10) {
                 self.idleCounter = 0
                 self.setCatState(.lyingDown)
                 return
             }
 
-            // After ~2-4 min lying → fall into deep sleep
-            if self.catState == .lyingDown && self.idleCounter >= Int.random(in: 24...48) {
+            // After 1.5-5 min lying → usually falls asleep (zzZ), sometimes
+            // just gets back up
+            if self.catState == .lyingDown && self.idleCounter >= self.restTicks(18...60) {
                 self.idleCounter = 0
-                self.setCatState(.sleeping)
+                if Int.random(in: 0..<10) < 7 {
+                    self.playTransition(.beforeSleep, then: .sleeping)
+                } else {
+                    self.setCatState(.idle)
+                }
                 return
             }
 
-            // After ~10-20 min deep sleep → wake up
-            if self.catState == .sleeping && self.idleCounter >= Int.random(in: 120...240) {
+            // Deep sleep (zzZ) lasts 4-10 min → wake up
+            if self.catState == .sleeping && self.idleCounter >= self.restTicks(48...120) {
                 self.idleCounter = 0
-                self.setCatState(.idle)
+                self.playTransition(.afterSleep, then: .idle)
                 return
             }
         }
     }
 
-    private func startCustomAction(_ extra: CatFrames.ExtraAction) {
+    private func restTicks(_ range: ClosedRange<Int>) -> Int {
+        if let limit = restLimit { return limit }
+        let limit = Int.random(in: range)
+        restLimit = limit
+        return limit
+    }
+
+    private func startCustomAction(_ extra: CatFrames.ExtraAction, then next: CatState = .idle) {
         currentCustomAction = extra
-        customActionEndsAt = Date().addingTimeInterval(extra.duration * Double.random(in: 0.8...1.2))
+        // Play-once extras end on their last frame (startFrameAnimation);
+        // the deadline is only a backstop for them
+        customActionEndsAt = Date().addingTimeInterval(extra.loop ? extra.duration * Double.random(in: 0.8...1.2) : 120)
+        customActionNextState = next
         // setCatState picks the action group, loads the folder's frames and
         // re-runs resizeCatWindow, so each extra gets its own aspect ratio
         setCatState(.custom)
+        playActionSound(extra.name)
+    }
+
+    private func finishCustomAction() {
+        let next = customActionNextState
+        idleCounter = 0
+        setCatState(next)
+    }
+
+    // Falling asleep and waking up go through the skin's before_sleep /
+    // after_sleep extra (yawn, stretch) when it has one. Only the behavior
+    // loop does this: the reminder mode and clocking in or out never change
+    // what she is doing — the cat keeps her own schedule whatever the human
+    // is doing.
+    private func playTransition(_ trigger: CatFrames.Trigger, then next: CatState) {
+        if let extra = CatFrames.transitionAction(trigger) {
+            startCustomAction(extra, then: next)
+        } else {
+            setCatState(next)
+        }
     }
 
     // MARK: - Walking
@@ -916,6 +1013,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         sound?.play()
     }
 
+    // An extra action with its own Sounds/<folder name>/ (yawn, stretch ...)
+    // plays one of those when it starts; without one she stays quiet.
+    private func playActionSound(_ action: String) {
+        guard settings.soundEnabled, settings.globalMode != .superDND else { return }
+        if actionSounds[action] == nil {
+            actionSounds[action] = CatFrames.loadActionSounds(action)
+        }
+        guard let sound = actionSounds[action]?.randomElement() else { return }
+        sound.volume = 0.3
+        sound.play()
+    }
+
     func onClicked() {
         if isReminding { return }
         guard catState != .attacking else { return }
@@ -1056,7 +1165,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         pawWindow.isOpaque = false
         pawWindow.backgroundColor = .clear
-        pawWindow.level = .floating
+        // Same layer as the cat (it may be .normal when "always on top" is
+        // off), and just beneath it so the prints stay under the paws
+        pawWindow.level = catWindow.level
         pawWindow.hasShadow = false
         pawWindow.ignoresMouseEvents = true
 
@@ -1075,7 +1186,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             pawWindow.contentView = label
         }
 
-        pawWindow.orderFrontRegardless()
+        pawWindow.order(.below, relativeTo: catWindow.windowNumber)
         pawPrintWindows.append(pawWindow)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -1931,7 +2042,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else if duty.isOnBreak {
             title = " ☕️"
         } else if duty.isOnDuty {
-            title = " ⏱" + compactCoarseHours(todayActiveMinutes())
+            // current block (emoji + time in it) | today's total
+            let kind = duty.blockKind ?? .mixed
+            title = " \(kind.emoji) \(compactMinutes(currentBlockMinutes())) | \(compactCoarseHours(todayActiveMinutes()))"
         } else {
             title = ""
         }
@@ -1942,7 +2055,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func compactCoarseHours(_ minutes: Int) -> String {
         if minutes < 30 { return "<0.5h" }
         let hours = Double(Int((Double(minutes) / 30.0).rounded())) / 2.0
-        return hours == hours.rounded() ? "~\(Int(hours))h" : "~\(hours)h"
+        return hours == hours.rounded() ? "\(Int(hours))h" : "\(hours)h"
+    }
+
+    private func compactMinutes(_ minutes: Int) -> String {
+        minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h\(String(format: "%02d", minutes % 60))m"
+    }
+
+    private func currentBlockMinutes() -> Int {
+        DutyManager.shared.stretchStart.map { max(0, Int(Date().timeIntervalSince($0) / 60)) } ?? 0
+    }
+
+    // "📚 研究 / 写作「改 intro」" — the declared block, Mixed when nothing was declared
+    private func blockLabel(noteLimit: Int? = nil) -> String {
+        let duty = DutyManager.shared
+        let kind = duty.blockKind ?? .mixed
+        var label = "\(kind.emoji) \(kind.displayName(lang: L))"
+        var note = duty.blockNote
+        if let limit = noteLimit, note.count > limit { note = String(note.prefix(limit)) + "…" }
+        if !note.isEmpty { label += "「\(note)」" }
+        return label
     }
 
     @objc private func openDeepFocus() {
@@ -2004,22 +2136,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func endFocusFromMenu() {
         guard let finished = focusManager.stop() else { return }
         hideFocusHUD()
-        closeStretchWithPrompt(restart: true)
         refreshMenu()
         updateFocusMenuBar()
         showFocusEndNotification(finished)
     }
 
-    // Close the running stretch with the labeling prompt; optionally start a new one
-    private func closeStretchWithPrompt(restart: Bool) {
+    // Close the running stretch (Break / Clock-out). A block declared as
+    // something specific only gets a one-key "as planned?" check; Mixed or
+    // undeclared blocks are labeled after the fact.
+    private func closeStretchWithPrompt() {
         let duty = DutyManager.shared
         guard let start = duty.stretchStart else { return }
         let minutes = Int(Date().timeIntervalSince(start) / 60)
-        let (kind, note) = askSegmentKind(minutes: minutes)
-        duty.closeStretch(kind: kind, note: note)
-        if restart, duty.isOnDuty, !duty.isOnBreak {
-            duty.stretchStart = Date()
+        if let planned = duty.blockKind, planned != .mixed {
+            if confirmBlockAsPlanned(planned, minutes: minutes) {
+                duty.closeStretch()
+            } else {
+                let (kind, note) = askSegmentKind(minutes: minutes)
+                duty.closeStretch(kind: kind, note: note)
+            }
+            return
         }
+        let (kind, note) = askSegmentKind(minutes: minutes, note: duty.blockNote)
+        duty.closeStretch(kind: kind, note: note)
+    }
+
+    // true = the block went as declared (Enter); false = it drifted
+    private func confirmBlockAsPlanned(_ planned: WorkKind, minutes: Int) -> Bool {
+        let en = L == .english
+        let alert = NSAlert()
+        alert.messageText = en
+            ? "Did this block go as planned? (\(formatMinutes(minutes)))"
+            : "这段按计划做了吗？（\(formatMinutes(minutes))）"
+        alert.informativeText = (en ? "Planned: " : "计划：") + blockLabel()
+        alert.addButton(withTitle: en ? "Yes" : "是的")
+        alert.addButton(withTitle: en ? "Drifted..." : "跑偏了...")
+        return runAlertFront(alert) == .alertFirstButtonReturn
     }
 
     // Sprint start is self-initiated → always light (meow + bubble), never the big overlay
@@ -2112,7 +2264,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let mins = duty.openBreak.map { max(0, Int(Date().timeIntervalSince($0.start) / 60)) } ?? 0
                 return en ? "🟡 On break · \(formatMinutes(mins))" : "🟡 休息中 · 已 \(formatMinutes(mins))"
             }
-            return "🟢 WORKING · " + formatMinutes(todayActiveMinutes())
+            return "🟢 " + blockLabel(noteLimit: 16) + (en ? " · this block " : " · 这段 ") + formatMinutes(currentBlockMinutes())
         }
         let periods = duty.periodsOn(day: Date())
         guard let first = periods.first else {
@@ -2161,7 +2313,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let title: String
         switch tag {
         case 1:
-            interval = (cal.dateInterval(of: .weekOfYear, for: now.addingTimeInterval(-cutoff)).map(shifted)) ?? fallbackInterval
+            interval = DutyManager.weekInterval(containing: now)
             title = en ? "This Week" : "本周工作统计"
         case 2:
             interval = (cal.dateInterval(of: .month, for: now.addingTimeInterval(-cutoff)).map(shifted)) ?? fallbackInterval
@@ -2179,7 +2331,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Primary record: auto-tracked work segments (+ the running stretch)
         var segments = duty.segments.filter { interval.contains($0.start) }
         if let stretch = duty.stretchStart, interval.contains(stretch) {
-            segments.append(WorkSegment(id: UUID(), start: stretch, end: now, kind: .mixed, note: en ? "(ongoing)" : "（进行中）"))
+            segments.append(WorkSegment(id: UUID(), start: stretch, end: now, kind: duty.blockKind ?? .mixed, note: en ? "(ongoing)" : "（进行中）", plannedKind: duty.blockKind))
         }
         segments.sort { $0.start < $1.start }
         let workMin = segments.reduce(0) { $0 + $1.durationMinutes }
@@ -2195,6 +2347,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "HH:mm"
         var lines: [String] = []
+
+        // ── Layer 0: the line for this page's own period, then the lines one
+        // level down (week → its days, month → its weeks, year → its months).
+        // Days never travel past their week; weeks never past their month.
+        if tag == 0 {
+            let summary = duty.summary(on: now)
+            if !summary.isEmpty {
+                lines.append("📝 " + summary)
+                lines.append("")
+            }
+        } else {
+            let level: DutyManager.SummaryLevel = tag == 1 ? .week : (tag == 2 ? .month : .year)
+            let own = duty.periodSummary(level, containing: now)
+            if !own.isEmpty {
+                let label = tag == 1 ? (en ? "This week" : "本周") : (tag == 2 ? (en ? "This month" : "本月") : (en ? "This year" : "今年"))
+                lines.append("📝 \(label)\(en ? ": " : "：")\(own)")
+            }
+            let sub = summaryChildLines(level, containing: now)
+            if !sub.isEmpty {
+                lines.append(tag == 1 ? (en ? "Day by day:" : "每天：") : (tag == 2 ? (en ? "Week by week:" : "每周：") : (en ? "Month by month:" : "每月：")))
+                lines.append(contentsOf: sub)
+            }
+            if !own.isEmpty || !sub.isEmpty { lines.append("") }
+        }
+        let ledgerLineCount = lines.count
 
         if tag == 0 {
             // ── Layer 1: boundary (今天的工作边界) ──
@@ -2325,7 +2502,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if segments.isEmpty && focus.isEmpty {
             lines.append(en ? "Nothing tracked yet." : "还没有记录。")
         } else {
-            if tag != 0 && lines.isEmpty {
+            if tag != 0 && lines.count == ledgerLineCount {
                 lines.append((en ? "Active work: " : "实际工作：") + formatMinutes(workMin))
             }
             var kindMinutes: [Int: Int] = [:]
@@ -2343,6 +2520,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     lines.append("\(kind.emoji) \(kind.displayName(lang: L))：\(formatMinutes(mins))（\(count) 段）")
                 }
             }
+            // Blocks declared as something specific: how many stayed on plan
+            // (closed segments only — the running one hasn't been confirmed yet)
+            let declared = duty.segments.filter { interval.contains($0.start) && ($0.plannedKind ?? .mixed) != .mixed }
+            if !declared.isEmpty {
+                let drifted = declared.filter { $0.drifted }.count
+                lines.append(en
+                    ? "Declared blocks: \(declared.count - drifted) as planned · \(drifted) drifted"
+                    : "预定区块：按计划 \(declared.count - drifted) 段 · 跑偏 \(drifted) 段")
+            }
             lines.append("")
             lines.append(en ? "Log:" : "记录：")
 
@@ -2354,6 +2540,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let endStr = timeFmt.string(from: segment.end)
                 var line = "\(startStr)–\(endStr)  \(segment.kind.emoji) \(segment.kind.displayName(lang: L))  \(formatMinutes(segment.durationMinutes))"
                 if !segment.note.isEmpty { line += "  「\(segment.note)」" }
+                if segment.drifted, let planned = segment.plannedKind {
+                    line += en ? "  (planned \(planned.emoji))" : "  （计划 \(planned.emoji)）"
+                }
                 return line
             }
 
@@ -2424,9 +2613,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 action: #selector(statsPeriodChanged(_:))
             )
             seg.selectedSegment = 0
-            seg.frame = NSRect(x: 20, y: 402, width: 320, height: 26)
+            seg.frame = NSRect(x: 20, y: 402, width: 230, height: 26)
             content.addSubview(seg)
             statsSegment = seg
+            let editButton = NSButton(title: "", target: self, action: #selector(editStatsSummary))
+            editButton.bezelStyle = .rounded
+            editButton.frame = NSRect(x: 255, y: 400, width: 135, height: 30)
+            content.addSubview(editButton)
+            statsEditButton = editButton
+            // Week page only: go back and fix any day that isn't packed yet
+            let daysButton = NSButton(title: en ? "Edit days..." : "补写每天...", target: self, action: #selector(editEarlierDays))
+            daysButton.bezelStyle = .rounded
+            daysButton.frame = NSRect(x: 390, y: 400, width: 115, height: 30)
+            content.addSubview(daysButton)
+            statsDaysButton = daysButton
             let scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 480, height: 372))
             scroll.hasVerticalScroller = true
             scroll.borderType = .bezelBorder
@@ -2458,6 +2658,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let win = statsWindow, let tv = statsTextView, let seg = statsSegment else { return }
         let result = statsText(forTag: max(0, seg.selectedSegment))
         win.title = result.title
+        let en = L == .english
+        let titles = en
+            ? ["📝 Today's line...", "📝 This week's line...", "📝 This month's line...", "📝 This year's line..."]
+            : ["📝 写今日一句...", "📝 写本周一句...", "📝 写本月一句...", "📝 写今年一句..."]
+        statsEditButton?.title = titles[min(3, max(0, seg.selectedSegment))]
+        statsDaysButton?.isHidden = seg.selectedSegment != 1
         tv.string = result.body
     }
 
@@ -2580,15 +2786,91 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: en ? "Cancel" : "取消")
             guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
         }
+        clockInWithIntent(title: en ? "Clock in — what is this block for?" : "上班打卡——这段时间主要做什么？")
+    }
+
+    // Clock in with the block declared up front; false = cancelled, nothing recorded
+    @discardableResult
+    private func clockInWithIntent(title: String, cancelTitle: String? = nil) -> Bool {
+        let en = L == .english
+        guard let (kind, note) = askBlockIntent(title: title, confirmTitle: en ? "Clock in" : "上班打卡", cancelTitle: cancelTitle) else { return false }
+        let duty = DutyManager.shared
         duty.clockIn()
+        duty.setBlock(kind: kind, note: note)
         playRandomSound()
-        if catState == .sleeping { setCatState(.idle) }
         refreshMenu()
         updateFocusMenuBar()
+        announceBlock()
+        return true
+    }
+
+    // Up-front declaration: what is this block for? Mixed preselected (Enter
+    // confirms), digit keys pick a kind. nil = cancelled.
+    private func askBlockIntent(title: String, confirmTitle: String, cancelTitle: String? = nil) -> (WorkKind, String)? {
+        let en = L == .english
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = en
+            ? "One kind of work per block. Press 1–5 to pick, Enter to start; use Switch Block when you move on."
+            : "一段只干一类事。按 1–5 直接选，回车开始；中途要换就点「切换区块」。"
+        alert.addButton(withTitle: confirmTitle)
+        let cancel = alert.addButton(withTitle: cancelTitle ?? (en ? "Cancel" : "取消"))
+        cancel.keyEquivalent = "\u{1b}"
+
+        let kinds = WorkKind.plannable
+        let rowH: CGFloat = 24
+        let picker = BlockPickerView(frame: NSRect(x: 0, y: 0, width: 300, height: CGFloat(kinds.count) * rowH + 34))
+        for (i, kind) in kinds.enumerated() {
+            let radio = NSButton(radioButtonWithTitle: "\(i + 1)   \(kind.emoji) \(kind.displayName(lang: L))",
+                                 target: picker, action: #selector(BlockPickerView.radioClicked(_:)))
+            radio.tag = i
+            radio.frame = NSRect(x: 0, y: picker.frame.height - CGFloat(i + 1) * rowH, width: 300, height: rowH)
+            radio.state = i == 0 ? .on : .off
+            picker.addSubview(radio)
+            picker.radios.append(radio)
+        }
+        let noteField = NSTextField(string: "")
+        noteField.placeholderString = en ? "what exactly? (optional)" : "具体做什么（可选）"
+        noteField.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        picker.addSubview(noteField)
+        picker.noteField = noteField
+        picker.cancelButton = cancel
+        alert.accessoryView = picker
+        // The picker (not the note field) takes the keys first, so 1–5 select
+        alert.window.initialFirstResponder = picker
+
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return nil }
+        return (kinds[picker.selectedIndex], noteField.stringValue.trimmingCharacters(in: .whitespaces))
+    }
+
+    // Light toast so the declared block is seen once on the cat, then lives in the menu bar
+    private func announceBlock() {
+        guard settings.globalMode != .superDND else { return }
+        showSoftToast((L == .english ? "This block: " : "这段：") + blockLabel(noteLimit: 16))
+    }
+
+    // Moving on to something else is an explicit act: the old block is logged
+    // as declared and a new one starts now
+    @objc private func switchBlockFromMenu() {
+        let duty = DutyManager.shared
+        guard duty.isOnDuty, !duty.isOnBreak else { return }
+        let en = L == .english
+        guard let (kind, note) = askBlockIntent(title: en ? "Switch block — what's next?" : "切换区块——接下来做什么？", confirmTitle: en ? "Switch" : "切换") else { return }
+        if kind == duty.blockKind && note == duty.blockNote { return }
+        if let start = duty.stretchStart, Date().timeIntervalSince(start) < 60 {
+            // declared a moment ago → a correction, not a new block
+        } else {
+            duty.closeStretch()
+            duty.stretchStart = Date()
+        }
+        duty.setBlock(kind: kind, note: note)
+        refreshMenu()
+        updateFocusMenuBar()
+        announceBlock()
     }
 
     // Light post-hoc labeling — Mixed preselected, Enter confirms
-    private func askSegmentKind(minutes: Int) -> (WorkKind, String) {
+    private func askSegmentKind(minutes: Int, note: String = "") -> (WorkKind, String) {
         let en = L == .english
         let alert = NSAlert()
         alert.messageText = en ? "What was this mostly? (\(formatMinutes(minutes)))" : "这一段主要在干什么？（\(formatMinutes(minutes))）"
@@ -2600,7 +2882,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             popup.addItem(withTitle: "\(kind.emoji) \(kind.displayName(lang: L))")
         }
         container.addSubview(popup)
-        let noteField = NSTextField(string: "")
+        let noteField = NSTextField(string: note)
         noteField.placeholderString = en ? "note (optional)" : "备注（可选）"
         noteField.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         container.addSubview(noteField)
@@ -2617,24 +2899,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = focusManager.stop()
             hideFocusHUD()
         }
-        closeStretchWithPrompt(restart: false)
+        closeStretchWithPrompt()
         duty.startBreak()
         refreshMenu()
         updateFocusMenuBar()
     }
 
     @objc private func endBreakFromMenu() {
+        let en = L == .english
         let duty = DutyManager.shared
+        guard duty.isOnBreak else { return }
         // "Back to work" the morning after: that break belongs to a day that
         // was never clocked out. Settle it; today starts with a fresh clock-in.
         if duty.staleOpenPeriod() != nil {
             checkStaleDutyOnLaunch()
             return
         }
+        guard let (kind, note) = askBlockIntent(title: en ? "Back to work — what is this block for?" : "回来工作——这段时间主要做什么？", confirmTitle: en ? "Resume" : "开始") else { return }
         duty.endBreak()
         duty.stretchStart = Date()
+        duty.setBlock(kind: kind, note: note)
         refreshMenu()
         updateFocusMenuBar()
+        announceBlock()
     }
 
     // MARK: - Backfill punch (补打卡)
@@ -2754,16 +3041,273 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = focusManager.stop(at: clockOut!)
                 hideFocusHUD()
             }
-            let result = duty.applyBackfill(clockIn: clockIn, clockOut: clockOut, final: isFinal)
+            _ = duty.applyBackfill(clockIn: clockIn, clockOut: clockOut, final: isFinal)
             refreshMenu()
             updateFocusMenuBar()
-            switch result {
-            case .clockedOut:
-                if !isReminding { setCatState(.sleeping) }
-            case .clockedIn:
-                if catState == .sleeping { setCatState(.idle) }
-            }
             return
+        }
+    }
+
+    // MARK: - Day summary (今日一句)
+
+    // One line on what today was mostly about. Pre-filled with what's already
+    // there, so a second clock-out the same day edits instead of overwriting.
+    private func daySummaryField() -> NSTextField {
+        let en = L == .english
+        let field = NSTextField(string: DutyManager.shared.summary(on: Date()))
+        field.placeholderString = en
+            ? "Today in one line (optional) — e.g. submitted the manuscript"
+            : "今天主要做了什么？一句话（可选）例：交了稿件"
+        field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
+        return field
+    }
+
+    // Menu + stats "Today" page: always today's line. Earlier days are edited
+    // from the stats "Week" page or the Monday wrap-up.
+    @objc private func editDaySummary() {
+        let en = L == .english
+        let alert = NSAlert()
+        alert.messageText = en ? "Today in one line" : "今日一句"
+        alert.informativeText = en
+            ? "What was today mostly about? Anything counts — work, a finished craft, a real rest."
+            : "今天主要做了什么？什么都算——工作、做完的手工、好好休息。"
+        alert.addButton(withTitle: en ? "Save" : "保存")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let field = daySummaryField()
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+        DutyManager.shared.setSummary(field.stringValue, on: Date())
+        refreshStatsWindow()
+    }
+
+    @objc private func editEarlierDays() {
+        runSummaryEditor(days: DutyManager.shared.editableSummaryDays())
+        refreshStatsWindow()
+    }
+
+    // Stats window button: edits the line of whichever page is showing
+    @objc private func editStatsSummary() {
+        switch statsSegment?.selectedSegment ?? 0 {
+        case 1: editPeriodSummary(.week)
+        case 2: editPeriodSummary(.month)
+        case 3: editPeriodSummary(.year)
+        default: editDaySummary()
+        }
+    }
+
+    private func editPeriodSummary(_ level: DutyManager.SummaryLevel) {
+        let en = L == .english
+        let duty = DutyManager.shared
+        let now = Date()
+        let alert = NSAlert()
+        switch level {
+        case .week:
+            alert.messageText = en ? "This week in one line" : "本周一句"
+            alert.informativeText = en ? "It stays editable until next Monday's wrap-up." : "下周一打包之前都可以改。"
+        case .month:
+            alert.messageText = en ? "This month in one line" : "本月一句"
+            alert.informativeText = en ? "It stays editable until the wrap-up on the 1st." : "下个月 1 号打包之前都可以改。"
+        case .year:
+            alert.messageText = en ? "This year in one line" : "今年一句"
+            alert.informativeText = en ? "It stays editable until the New Year wrap-up." : "明年元旦打包之前都可以改。"
+        }
+        alert.addButton(withTitle: en ? "Save" : "保存")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let field = NSTextField(string: duty.periodSummary(level, containing: now))
+        field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+        duty.setPeriodSummary(field.stringValue, level, containing: now)
+        refreshStatsWindow()
+    }
+
+    // The lines one level below a period: a week's days, a month's weeks, a year's months
+    private func summaryChildLines(_ level: DutyManager.SummaryLevel, containing date: Date) -> [String] {
+        let en = L == .english
+        let duty = DutyManager.shared
+        switch level {
+        case .week:
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: en ? "en_US" : "zh_CN")
+            fmt.dateFormat = "MM-dd EEE"
+            return duty.summaries(in: DutyManager.weekInterval(containing: date)).map { "\(fmt.string(from: $0.day))  \($0.text)" }
+        case .month:
+            let fmt = DateFormatter()
+            fmt.dateFormat = "MM-dd"
+            return duty.weekSummaries(inMonthOf: date).map { entry in
+                let sunday = Calendar.current.date(byAdding: .day, value: 6, to: entry.monday) ?? entry.monday
+                return "\(fmt.string(from: entry.monday))~\(fmt.string(from: sunday))  \(entry.text)"
+            }
+        case .year:
+            return duty.monthSummaries(inYearOf: date).map { en ? "\(DateFormatter().shortMonthSymbols[$0.month - 1])  \($0.text)" : "\($0.month)月  \($0.text)" }
+        }
+    }
+
+    private func summaryDayTitle(_ day: Date) -> String {
+        let en = L == .english
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: en ? "en_US" : "zh_CN")
+        fmt.dateFormat = en ? "EEE MMM d" : "M月d日 EEE"
+        let day = DutyManager.workdayKey(for: day)
+        var title = fmt.string(from: day)
+        let today = DutyManager.workdayKey(for: Date())
+        if day == today {
+            title += en ? " (today)" : "（今天）"
+        } else if let y = Calendar.current.date(byAdding: .day, value: -1, to: today), day == y {
+            title += en ? " (yesterday)" : "（昨天）"
+        }
+        return title
+    }
+
+    // Pick a day (newest first), write or change its line. Switching days keeps
+    // what was typed; Save writes every day touched. Days already closed by a
+    // weekly recap never show up here.
+    private func runSummaryEditor(days: [Date]) {
+        let en = L == .english
+        let duty = DutyManager.shared
+        guard !days.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = en ? "One line per day" : "每天一句"
+        alert.informativeText = en
+            ? "What was the day mostly about? Anything counts — work, a finished craft, a real rest.\nA week closes after its Monday recap."
+            : "那天主要做了什么？什么都算——工作、做完的手工、好好休息。\n每周一回顾之后，上一周就定稿不能再改。"
+        alert.addButton(withTitle: en ? "Save" : "保存")
+        alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 58))
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 32, width: 320, height: 26), pullsDown: false)
+        for day in days {
+            let mark = duty.summary(on: day).isEmpty ? "" : "  ✓"
+            popup.addItem(withTitle: summaryDayTitle(day) + mark)
+        }
+        popup.target = self
+        popup.action = #selector(summaryEditorDayChanged(_:))
+        container.addSubview(popup)
+        let field = NSTextField(string: duty.summary(on: days[0]))
+        field.placeholderString = en ? "e.g. submitted the manuscript" : "例：交了稿件"
+        field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
+        container.addSubview(field)
+        summaryEditorDays = days
+        summaryEditorDrafts = [:]
+        summaryEditorIndex = 0
+        summaryEditorField = field
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = field
+        guard runAlertFront(alert) == .alertFirstButtonReturn else { return }
+        summaryEditorDrafts[summaryEditorIndex] = field.stringValue
+        for (index, text) in summaryEditorDrafts where days.indices.contains(index) {
+            duty.setSummary(text, on: days[index])
+        }
+    }
+
+    @objc private func summaryEditorDayChanged(_ sender: NSPopUpButton) {
+        guard let field = summaryEditorField else { return }
+        summaryEditorDrafts[summaryEditorIndex] = field.stringValue
+        summaryEditorIndex = sender.indexOfSelectedItem
+        guard summaryEditorDays.indices.contains(summaryEditorIndex) else { return }
+        field.stringValue = summaryEditorDrafts[summaryEditorIndex]
+            ?? DutyManager.shared.summary(on: summaryEditorDays[summaryEditorIndex])
+    }
+
+    // MARK: - Wrap-ups (周一打包上周 / 1 号打包上月 / 元旦打包去年)
+
+    // Each wrap-up shows the lines one level down, takes one line for the
+    // period itself, and freezes both. Order matters: last week is packed
+    // before last month, last month before last year.
+    private func checkWrapUps() {
+        let duty = DutyManager.shared
+        guard !idlePromptActive, !isReminding, NSApp.modalWindow == nil else { return }
+        if let deferred = weeklyRecapDeferredAt, Date().timeIntervalSince(deferred) < 3600 { return }
+
+        if let week = duty.pendingRecapWeek() {
+            let inside = week.start.addingTimeInterval(3600)
+            // Nothing happened that week (app unused): close it quietly
+            let hadDuty = duty.periods.contains { $0.onDuty >= week.start && $0.onDuty < week.end }
+            if duty.summaries(in: week).isEmpty && !hadDuty && duty.periodSummary(.week, containing: inside).isEmpty {
+                duty.markWrapped(.week, containing: inside)
+            } else if !runWrapUp(.week, containing: inside) {
+                return
+            }
+        }
+        for level in [DutyManager.SummaryLevel.month, .year] {
+            guard let inside = duty.pendingWrap(level) else { continue }
+            if summaryChildLines(level, containing: inside).isEmpty && duty.periodSummary(level, containing: inside).isEmpty {
+                duty.markWrapped(level, containing: inside)
+            } else if !runWrapUp(level, containing: inside) {
+                return
+            }
+        }
+    }
+
+    // false = "later" (nothing frozen; ask again in an hour)
+    private func runWrapUp(_ level: DutyManager.SummaryLevel, containing inside: Date) -> Bool {
+        idlePromptActive = true
+        defer { idlePromptActive = false }
+        let en = L == .english
+        let duty = DutyManager.shared
+        let cal = Calendar.current
+        let day = DutyManager.workdayKey(for: inside)
+        var draft = duty.periodSummary(level, containing: inside)
+        while true {
+            let children = summaryChildLines(level, containing: inside)
+            let alert = NSAlert()
+            let placeholder: String
+            var body: String
+            switch level {
+            case .week:
+                alert.messageText = en ? "Wrap up last week" : "打包上周"
+                body = children.isEmpty ? (en ? "No daily lines were written last week." : "上周没有留下每天的记录。") : children.joined(separator: "\n")
+                body += en
+                    ? "\n\nPut the week in one line. Once packed, last week's days and this line are final."
+                    : "\n\n用一句话收下这一周。打包之后，上周每天的记录和这一句都定稿，不能再改。"
+                placeholder = en ? "Last week in one line (optional)" : "上周用一句话说（可选）"
+            case .month:
+                let m = cal.component(.month, from: day)
+                alert.messageText = en ? "Wrap up last month" : "打包上个月（\(m)月）"
+                body = children.isEmpty ? (en ? "No weekly lines for that month." : "这个月没有留下每周的记录。") : children.joined(separator: "\n")
+                body += en
+                    ? "\n\nPut the month in one line. Once packed, it is final."
+                    : "\n\n用一句话收下这个月。打包之后就定稿，不能再改。"
+                placeholder = en ? "Last month in one line (optional)" : "上个月用一句话说（可选）"
+            case .year:
+                let y = cal.component(.year, from: day)
+                alert.messageText = en ? "Wrap up \(y)" : "打包 \(y) 年"
+                body = children.isEmpty ? (en ? "No monthly lines for that year." : "这一年没有留下每月的记录。") : children.joined(separator: "\n")
+                body += en
+                    ? "\n\nPut the year in one line. Once packed, it is final."
+                    : "\n\n用一句话收下这一年。打包之后就定稿，不能再改。"
+                placeholder = en ? "The year in one line (optional)" : "这一年用一句话说（可选）"
+            }
+            alert.informativeText = body
+            alert.addButton(withTitle: en ? "Pack it" : "打包收下")
+            if level == .week {
+                alert.addButton(withTitle: en ? "Fill in days first..." : "先补写每天...")
+            }
+            alert.addButton(withTitle: en ? "Later" : "稍后再看")
+            let field = NSTextField(string: draft)
+            field.placeholderString = placeholder
+            field.frame = NSRect(x: 0, y: 0, width: 340, height: 24)
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            let response = runAlertFront(alert)
+            draft = field.stringValue
+            if response == .alertFirstButtonReturn {
+                duty.setPeriodSummary(draft, level, containing: inside)
+                duty.markWrapped(level, containing: inside)
+                weeklyRecapDeferredAt = nil
+                refreshStatsWindow()
+                return true
+            }
+            if level == .week && response == .alertSecondButtonReturn {
+                let days = DutyManager.workdays(in: DutyManager.weekInterval(containing: inside))
+                runSummaryEditor(days: days.reversed().filter { !duty.isSummaryLocked($0) })
+                continue
+            }
+            // Keep what was typed so "later" doesn't lose it
+            duty.setPeriodSummary(draft, level, containing: inside)
+            weeklyRecapDeferredAt = Date()
+            return false
         }
     }
 
@@ -2783,20 +3327,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: en ? "Done for today" : "今天到此结束")
         alert.addButton(withTitle: en ? "Stepping out (may return)" : "暂时下班（可能还回来）")
         alert.addButton(withTitle: en ? "Cancel" : "取消")
+        let summaryField = daySummaryField()
+        alert.accessoryView = summaryField
+        alert.window.initialFirstResponder = summaryField
         let isFinal: Bool
         switch runAlertFront(alert) {
         case .alertFirstButtonReturn: isFinal = true
         case .alertSecondButtonReturn: isFinal = false
         default: return
         }
+        duty.setSummary(summaryField.stringValue, on: Date())
         _ = focusManager.stop()
         hideFocusHUD()
-        closeStretchWithPrompt(restart: false)
+        closeStretchWithPrompt()
         duty.clockOut(final: isFinal)
         refreshMenu()
         updateFocusMenuBar()
         playRandomSound()
-        if !isReminding { setCatState(.sleeping) }
         if isFinal {
             // 收工: show today's report instead of an animation
             statsSegment?.selectedSegment = 0
@@ -2873,8 +3420,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .alertFirstButtonReturn:
             duty.convertOpenBreakToWork()
         case .alertSecondButtonReturn:
-            duty.endBreak()
-            duty.stretchStart = Date()
+            endBreakFromMenu()
         default:
             break
         }
@@ -2900,8 +3446,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = focusManager.stop(at: start)
             hideFocusHUD()
         }
+        // An interruption, not a decision to stop: the declared block carries on
         if let stretch = duty.stretchStart, stretch < start {
-            duty.closeStretch(at: start, kind: .mixed)
+            duty.closeStretch(at: start, keepBlock: true)
         } else {
             duty.stretchStart = nil
         }
@@ -2935,19 +3482,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 hideFocusHUD()
             }
             if let stretch = duty.stretchStart, stretch < start {
-                duty.closeStretch(at: start, kind: .mixed)
+                duty.closeStretch(at: start)
             } else {
                 duty.stretchStart = nil
             }
             duty.clockOut(at: start, final: true)
-            if !isReminding { setCatState(.sleeping) }
         case .alertSecondButtonReturn:
             if focusManager.currentSession != nil {
                 _ = focusManager.stop(at: start)
                 hideFocusHUD()
             }
             if let stretch = duty.stretchStart, stretch < start {
-                duty.closeStretch(at: start, kind: .mixed)
+                duty.closeStretch(at: start, keepBlock: true)
             } else {
                 duty.stretchStart = nil
             }
@@ -3073,17 +3619,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if nowMin >= settings.workWindowStart && nowMin < settings.workWindowStart + 5
             && promptedWindowStartDay != today && !duty.isOnDuty && !duty.hasClockedOutToday {
             promptedWindowStartDay = today
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = en ? "Start workday?" : "开始今天的上班？"
-            alert.informativeText = en ? "Your work window has started. Clock in only if you confirm." : "到了你设定的工作时间窗。确认才会记录上班。"
-            alert.addButton(withTitle: en ? "Clock in" : "上班打卡")
-            alert.addButton(withTitle: en ? "Not yet" : "先不")
-            if runAlertFront(alert) == .alertFirstButtonReturn {
-                duty.clockIn()
-                refreshMenu()
-                updateFocusMenuBar()
-            }
+            // Clocks in only if confirmed
+            clockInWithIntent(title: en ? "Work window started — clock in? What is this block for?" : "到工作时间了，开始上班？这段主要做什么？",
+                              cancelTitle: en ? "Not yet" : "先不")
         }
         if nowMin >= settings.workWindowEnd && nowMin < settings.workWindowEnd + 5
             && promptedWindowEndDay != today && duty.isOnDuty {
@@ -3103,12 +3641,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func setMode(_ sender: NSMenuItem) {
         guard let mode = GlobalMode(rawValue: sender.tag) else { return }
         settings.globalMode = mode
-        if mode == .superDND {
-            setCatState(.sleeping)
-        } else {
-            idleCounter = 0
-            setCatState(.idle)
-        }
         refreshMenu()
     }
 
@@ -3123,6 +3655,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleAlwaysOnTop() {
         settings.alwaysOnTop.toggle()
         catWindow.level = settings.alwaysOnTop ? .floating : .normal
+        for paw in pawPrintWindows { paw.level = catWindow.level }
         refreshMenu()
     }
 
@@ -3271,6 +3804,46 @@ extension AppDelegate: AlarmManagerDelegate {
 }
 
 
+// Accessory view of the block picker. It is the dialog's first responder so
+// digit keys / arrows choose a kind; Tab moves on to the note field.
+private final class BlockPickerView: NSView {
+    var radios: [NSButton] = []
+    weak var noteField: NSTextField?
+    weak var cancelButton: NSButton?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    var selectedIndex: Int { radios.firstIndex { $0.state == .on } ?? 0 }
+
+    func select(_ index: Int) {
+        guard radios.indices.contains(index) else { return }
+        for (i, radio) in radios.enumerated() { radio.state = i == index ? .on : .off }
+    }
+
+    @objc func radioClicked(_ sender: NSButton) { select(sender.tag) }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76:  // Return / keypad Enter
+            window?.defaultButtonCell?.performClick(self)
+        case 48:      // Tab
+            window?.makeFirstResponder(noteField)
+        case 53:      // Esc
+            cancelButton?.performClick(self)
+        case 125:     // ↓
+            select(min(selectedIndex + 1, radios.count - 1))
+        case 126:     // ↑
+            select(max(selectedIndex - 1, 0))
+        default:
+            if let n = Int(event.charactersIgnoringModifiers ?? ""), (1...radios.count).contains(n) {
+                select(n - 1)
+            } else {
+                super.keyDown(with: event)
+            }
+        }
+    }
+}
+
 extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         if let skinMenu = skinSubmenu, menu === skinMenu {
@@ -3287,7 +3860,6 @@ extension AppDelegate: NSMenuDelegate {
 extension AppDelegate: FocusManagerDelegate {
     func focusSessionTimeUp(_ session: FocusSession) {
         hideFocusHUD()
-        closeStretchWithPrompt(restart: true)
         refreshMenu()
         updateFocusMenuBar()
         showFocusEndNotification(session)

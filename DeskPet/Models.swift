@@ -182,9 +182,13 @@ struct BreakPeriod: Codable, Identifiable {
     var end: Date?
 }
 
-// Coarse post-hoc labels for auto-tracked work stretches (state-first tracking).
-// Asked lightly at Break / Clock-out — never while working. Default Mixed.
+// Coarse labels for auto-tracked work stretches (state-first tracking).
+// Declared up front at Clock-in / Resume (the block), confirmed lightly at
+// Break / Clock-out — never while working. Default Mixed.
 enum WorkKind: Int, Codable, CaseIterable {
+    // What a block can be declared as up front (TBD only makes sense after the fact)
+    static let plannable: [WorkKind] = [.mixed, .research, .admin, .teaching, .other]
+
     case mixed = 0
     case research = 1
     case admin = 2
@@ -228,6 +232,9 @@ struct WorkSegment: Codable, Identifiable {
     var end: Date
     var kind: WorkKind
     var note: String
+    // What the block was declared as up front (nil = nothing declared / old data).
+    // Differs from `kind` when the block drifted.
+    var plannedKind: WorkKind? = nil
 
     // Counted on the minute grid the log prints (HH:mm), so "09:00–09:24"
     // reads 24 min and back-to-back segments add up to their span exactly —
@@ -236,5 +243,11 @@ struct WorkSegment: Codable, Identifiable {
         let s = (start.timeIntervalSinceReferenceDate / 60).rounded(.down)
         let e = (end.timeIntervalSinceReferenceDate / 60).rounded(.down)
         return max(0, Int(e - s))
+    }
+
+    // Declared a specific kind, ended up doing something else
+    var drifted: Bool {
+        guard let planned = plannedKind, planned != .mixed else { return false }
+        return planned != kind
     }
 }

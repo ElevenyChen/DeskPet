@@ -47,7 +47,9 @@ struct CatFrames {
         <skin name>/
           skin.json            optional, see below
           idle/                REQUIRED - the skin is only listed if idle/ has frames
-          lying_down/          lying down; sleeping reuses it (the app overlays zzZ)
+          lying_down/          lying down (dozing, no zzZ)
+          sleeping/            optional - deep sleep poses (the app overlays zzZ);
+                               without it sleeping reuses lying_down/ in the same pose
           walk_left/           side view walking left
           walk_right/          side view walking right
           reminder/            reminder / alert pose
@@ -75,6 +77,8 @@ struct CatFrames {
           "extras": {
             "coding":  { "weight": 5, "duration": 15, "frameInterval": 0.5 },
             "loading": { "weight": 3, "duration": 10, "wiggle": true },
+            "yawn":    { "when": "before_sleep", "frameInterval": 0.35 },
+            "stretch": { "when": "after_sleep",  "frameInterval": 0.35 },
             "unused":  { "weight": 0 }
           },
           "states": { "idle": { "frameInterval": 0.1 } },   // per-core-state frame speed
@@ -83,13 +87,22 @@ struct CatFrames {
           "reminderScale": 2                                 // strong-reminder zoom (default 3)
         }
 
-    - Core states: idle, lying_down, walk_left, walk_right, reminder, dragged, attacking.
+    - Core states: idle, lying_down, sleeping, walk_left, walk_right, reminder,
+      dragged, attacking.
     - Every other folder with frames is an extra action even without skin.json
-      (defaults: weight 2, duration 12 s, 0.5 s per frame, no wiggle).
+      (defaults: weight 2, duration 90 s, 0.5 s per frame, no wiggle).
     - weight: relative chance per 5-second idle tick (walking around is 6). 0 disables.
     - duration: seconds before the cat returns to idle (+/- 20% jitter).
     - frameInterval: seconds per frame.
     - wiggle: shuffle a little left/right while the action plays.
+    - when: "idle" (default) plays at random while idle. "before_sleep" plays
+      when the cat is about to fall asleep, "after_sleep" when it wakes up on
+      its own; these are transitions, never picked at random. With several
+      folders on the same "when", weight picks one.
+    - loop: false plays the frames once and moves on (duration is ignored).
+      Defaults to true for "idle" actions and false for transitions.
+      A before_sleep folder may hold groups named like the lying_down groups
+      (yawn/front/, yawn/side/) to match the pose the cat is lying in.
     - Folders named in "aliases" are core states, never extras.
     - states: per core state, "frameInterval" in seconds (GIF-derived frames
       usually want 0.1; the built-in cat uses 0.25-1.0).
@@ -174,6 +187,16 @@ struct CatFrames {
         let duration: TimeInterval       // seconds before returning to idle
         let frameInterval: TimeInterval  // seconds per frame
         let wiggle: Bool                 // shuffle left/right while playing (like the built-in "playing")
+        let loop: Bool                   // false = play the frames once, then move on (duration unused)
+        let trigger: Trigger             // when the behavior loop plays it
+    }
+
+    /// skin.json "when": random idle-time action, or a transition played
+    /// right before falling asleep / right after waking up.
+    enum Trigger: String {
+        case idle
+        case beforeSleep = "before_sleep"
+        case afterSleep = "after_sleep"
     }
 
     private struct SkinManifest: Decodable {
@@ -182,6 +205,8 @@ struct CatFrames {
             var duration: Double?
             var frameInterval: Double?
             var wiggle: Bool?
+            var loop: Bool?
+            var when: String?
         }
         struct State: Decodable {
             var frameInterval: Double?
@@ -201,10 +226,10 @@ struct CatFrames {
     }
 
     static let coreFolderNames: Set<String> = [
-        "idle", "lying_down", "walk_left", "walk_right", "reminder", "dragged", "attacking", "clicked",
+        "idle", "lying_down", "sleeping", "walk_left", "walk_right", "reminder", "dragged", "attacking", "clicked",
     ]
-    // Not actions: single-image assets and the legacy (empty) sleeping folder
-    private static let reservedFolderNames: Set<String> = ["icon", "paw_print", "sleeping"]
+    // Not actions: single-image assets
+    private static let reservedFolderNames: Set<String> = ["icon", "paw_print"]
 
     private static var manifestCache: [String: SkinManifest] = [:]
     private static var extrasCache: [String: [ExtraAction]] = [:]
@@ -225,10 +250,10 @@ struct CatFrames {
         return m
     }
 
-    /// Idle-time actions the active skin offers: every top-level folder with
+    /// Extra actions the active skin offers: every top-level folder with
     /// frames that is neither a core state, a reserved folder, nor an alias
-    /// source. Defaults: weight 2, duration 12s, 0.5s/frame, no wiggle.
-    /// weight 0 in skin.json disables a folder.
+    /// source. Defaults: weight 2, duration 90s, 0.5s/frame, no wiggle,
+    /// looping idle-time action. weight 0 in skin.json disables a folder.
     static func extraActions() -> [ExtraAction] {
         guard let base = spritesDir else { return [] }
         if let cached = extrasCache[base] { return cached }
@@ -247,12 +272,15 @@ struct CatFrames {
                 let spec = m.extras?[name]
                 let weight = Int((spec?.weight ?? 2).rounded())
                 guard weight > 0 else { continue }
+                let trigger = spec?.when.flatMap { Trigger(rawValue: $0.lowercased()) } ?? .idle
                 result.append(ExtraAction(
                     name: name,
                     weight: weight,
-                    duration: max(1, spec?.duration ?? 12),
+                    duration: max(1, spec?.duration ?? 90),
                     frameInterval: max(0.05, spec?.frameInterval ?? 0.5),
-                    wiggle: spec?.wiggle ?? false
+                    wiggle: spec?.wiggle ?? false,
+                    loop: spec?.loop ?? (trigger == .idle),
+                    trigger: trigger
                 ))
             }
         }
@@ -260,11 +288,40 @@ struct CatFrames {
         return result
     }
 
+    /// Extras the behavior loop picks from at random while the cat is idle.
+    static func idleActions() -> [ExtraAction] {
+        extraActions().filter { $0.trigger == .idle }
+    }
+
+    /// Transition to play for `trigger` (weighted pick when the skin has
+    /// several), nil when the skin has none.
+    static func transitionAction(_ trigger: Trigger) -> ExtraAction? {
+        let candidates = extraActions().filter { $0.trigger == trigger }
+        var roll = Int.random(in: 0..<max(1, candidates.reduce(0) { $0 + $1.weight }))
+        for c in candidates {
+            if roll < c.weight { return c }
+            roll -= c.weight
+        }
+        return nil
+    }
+
     /// Seconds per frame the skin asks for a core state, if skin.json says so.
     static func frameInterval(for state: CatState) -> TimeInterval? {
-        guard let base = spritesDir, state != .custom,
-              let v = manifest(for: base).states?[folderName(for: state)]?.frameInterval, v > 0 else { return nil }
+        guard let base = spritesDir, state != .custom, let states = manifest(for: base).states else { return nil }
+        var spec = states[folderName(for: state)]
+        // Sleeping on borrowed lying_down frames keeps that folder's speed
+        if spec?.frameInterval == nil, state == .sleeping, sleepingSharesLyingFrames {
+            spec = states["lying_down"]
+        }
+        guard let v = spec?.frameInterval, v > 0 else { return nil }
         return max(0.05, v)
+    }
+
+    /// True when the skin has no sleeping/ frames of its own, so sleeping
+    /// shows lying_down/ (same folder, same action groups).
+    static var sleepingSharesLyingFrames: Bool {
+        guard let base = spritesDir else { return true }
+        return resolveCoreDir(base: base, canonical: "sleeping") == nil
     }
 
     /// Window size multiplier the skin asks for (skin.json "scale"), default 1.
@@ -301,9 +358,13 @@ struct CatFrames {
         let canonical = folderName(for: state)
         let key = "\(base)|\(canonical)"
         if let cached = stateDirCache[key] { return cached }
-        let dir = resolveCoreDir(base: base, canonical: canonical) ?? "\(base)/\(canonical)"
-        stateDirCache[key] = dir
-        return dir
+        var dir = resolveCoreDir(base: base, canonical: canonical)
+        if dir == nil, state == .sleeping {
+            dir = resolveCoreDir(base: base, canonical: "lying_down")
+        }
+        let resolved = dir ?? "\(base)/\(canonical)"
+        stateDirCache[key] = resolved
+        return resolved
     }
 
     // MARK: - PNG Loading
@@ -311,7 +372,8 @@ struct CatFrames {
     static func folderName(for state: CatState) -> String {
         switch state {
         case .idle, .watchingUser, .lookingOut: return "idle"
-        case .sleeping, .lyingDown: return "lying_down"
+        case .lyingDown: return "lying_down"
+        case .sleeping: return "sleeping"  // frameDir falls back to lying_down
         case .walkingRight: return "walk_right"
         case .walkingLeft: return "walk_left"
         case .reminder: return "reminder"
@@ -767,19 +829,30 @@ struct CatFrames {
 
     // MARK: - Sound Loading
 
-    static func loadCustomSounds() -> [NSSound] {
-        guard let res = Bundle.main.resourcePath else { return [] }
-        let soundsDir = res + "/Sounds"
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(atPath: soundsDir) else { return [] }
-        let exts = ["aiff", "wav", "mp3", "m4a", "caf"]
+    // Sounds/ in the app bundle: audio files at the top level are the random
+    // meow pool; a subfolder named like an extra action (Sounds/yawn/) holds
+    // the sounds for that action, one picked at random each time it starts.
+    private static let soundExtensions: Set<String> = ["aiff", "aif", "wav", "mp3", "m4a", "caf"]
+
+    private static func loadSounds(in dir: String) -> [NSSound] {
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
         var sounds: [NSSound] = []
         for file in files.sorted() {
             let ext = (file as NSString).pathExtension.lowercased()
-            if exts.contains(ext), let s = NSSound(contentsOfFile: "\(soundsDir)/\(file)", byReference: false) {
+            if soundExtensions.contains(ext), let s = NSSound(contentsOfFile: "\(dir)/\(file)", byReference: false) {
                 sounds.append(s)
             }
         }
         return sounds
+    }
+
+    static func loadCustomSounds() -> [NSSound] {
+        guard let res = Bundle.main.resourcePath else { return [] }
+        return loadSounds(in: res + "/Sounds")
+    }
+
+    static func loadActionSounds(_ action: String) -> [NSSound] {
+        guard let res = Bundle.main.resourcePath else { return [] }
+        return loadSounds(in: res + "/Sounds/" + action)
     }
 }
